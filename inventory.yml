@@ -1,63 +1,201 @@
 all:
   vars:
-    network:
-      name: "virbr0"
-      domain: "quintellarosa.home"
-      base: "192.168.122.0"
-      prefix_length: 24
-      netmask: "255.255.255.0"
-      gateway: "192.168.122.1"
-      dns:
-        primary: "192.168.122.2"
-        secondary: "8.8.8.8"
-      ranges:
-        static:
-          start: "192.168.122.2"
-          end: "192.168.122.100"
+
+    domain: "quintellarosa.home"
+
+    networks:
+
+      lab01:
+        base: "192.168.1.0"
+        prefix_length: 24
+        netmask: "255.255.255.0"
+        gateway: "192.168.1.1"
+        dns:
+          primary: "192.168.1.2"
+          secondary: "8.8.8.8"
         dhcp:
-          start: "192.168.122.101"
-          end: "192.168.122.200"
-        metallb:
-          start: "192.168.122.240"
-          end: "192.168.122.250"
-    postgresql:
-      awx:
-        host: "{{ network.gateway }}"
-        port: 5432
-        sslmode: "prefer"
-        database: "awx"
-        user: "awx"
-      gitlab:
-        host: "{{ network.gateway }}"
-        port: 5432
-        sslmode: "prefer"
-        database: "gitlabhq_production"
-        user: "gitlab"
-      backstage:
-        host: "{{ network.gateway }}"
-        port: 5432
-        sslmode: "prefer"
-        database: "backstage"
-        user: "backstage"
-      keycloak:
-        host: "{{ network.gateway }}"
-        port: 5432
-        sslmode: "prefer"
-        database: "keycloak"
-        user: "keycloak"
+          libvirt: false
+          static:
+            start: "192.168.1.2"
+            end: "192.168.1.100"
+          pool:
+            start: "192.168.1.101"
+            end: "192.168.1.200"
+          load_balancers:
+            start: "192.168.1.240"
+            end: "192.168.1.250"
+      
+      lab02:
+        base: "192.168.2.0"
+        prefix_length: 24
+        netmask: "255.255.255.0"
+        gateway: "192.168.2.1"
+        dns:
+          primary: "192.168.2.2"
+          secondary: "8.8.8.8"
+        dhcp:
+          libvirt: true
+          pool:
+            start: "192.168.2.101"
+            end: "192.168.2.200"
+          load_balancers:
+            start: "192.168.2.240"
+            end: "192.168.2.250"
+
   children:
-    PersonalComputers:
+
+    Workstations:
       hosts:
+
         DellPrecision7550:
+          virtual: false
           ansible_connection: local
           # Ubuntu 26.04 defaults /usr/bin/sudo to sudo-rs; use sudo.ws when present, standard sudo on RedHat/other distros.
           ansible_become_exe: "{{ 'sudo.ws' if (lookup('ansible.builtin.fileglob', '/usr/bin/sudo.ws') | length > 0) else 'sudo' }}"
+          
+    Hypervisors:
+      hosts:
+
+        DellPrecision7550:
+          create_networks:
+            - "lab01"
+            
     DomainControllers:
       vars:
+
         ansible_connection: ssh
         ansible_shell_type: powershell
         ansible_user: Administrator
         ansible_ssh_private_key_file: ~/.ssh/id_ed25519
+      
       hosts:
+        
         LclWinLabDomCtl:
-          ansible_host: "{{ network.dns.primary }}"
+          virtual: true
+          ansible_host: "{{ networks[attached_networks[0]].dns.primary }}"
+          attached_networks:
+            - "lab01"
+
+    PostgreSQL:
+      hosts:
+
+        LclLnxLabPSQL01:
+          virtual: true
+          ansible_host: "192.168.1.21"
+          attached_networks:
+            - "lab01"
+
+        LclLnxPrdPSQL01:
+          virtual: false
+          ansible_host: "192.168.0.21"
+
+    KubernetesClusters:
+      children:
+
+        Precision7550:
+          vars:
+            k8s_cluster: "local"
+            attached_networks: ["lab01"]
+            cni: "cilium"
+            deploys:
+              Keycloak:
+                postgresql:
+                  host: "lcllnxlabpsql01.quintellarosa.home"
+                  port: 5432
+                  sslmode: "prefer"
+                  database: "keycloak"
+                  user: "keycloak"
+              Backstage:
+                postgresql:
+                  host: "lcllnxlabpsql01.quintellarosa.home"
+                  port: 5432
+                  sslmode: "prefer"
+                  database: "backstage"
+                  user: "backstage"
+              AWX:
+                postgresql:
+                  host: "lcllnxlabpsql01.quintellarosa.home"
+                  port: 5432
+                  sslmode: "prefer"
+                  database: "awx"
+                  user: "awx"
+          children:
+            k8s_local_master:
+              vars:
+                k8s_role: "master"
+              hosts:
+                DellPrecision7550:
+
+        k8s_main:
+          vars:
+            k8s_cluster: "main"
+            attached_networks: ["lab01"]
+            cni: "cilium"
+            deploys:
+              Keycloak:
+                postgresql:
+                  host: "lcllnxlabpsql01.quintellarosa.home"
+                  port: 5432
+                  sslmode: "prefer"
+                  database: "keycloak"
+                  user: "keycloak"
+              Backstage:
+                postgresql:
+                  host: "lcllnxlabpsql01.quintellarosa.home"
+                  port: 5432
+                  sslmode: "prefer"
+                  database: "backstage"
+                  user: "backstage"
+              AWX:
+                postgresql:
+                  host: "lcllnxlabpsql01.quintellarosa.home"
+                  port: 5432
+                  sslmode: "prefer"
+                  database: "awx"
+                  user: "awx"
+          children:
+            k8s_main_masters:
+              vars:
+                k8s_role: "master"
+              hosts:
+                LclLnxLabK8sM01:
+                  virtual: true
+                  allow_running_pods: false
+                LclLnxLabK8sM02:
+                  virtual: true
+                  allow_running_pods: false
+                LclLnxLabK8sM03:
+                  virtual: true
+                  allow_running_pods: false
+            k8s_main_workers:
+              vars:
+                k8s_role: "worker"
+              hosts:
+                LclLnxLabK8sW01:
+                  virtual: true
+                LclLnxLabK8sW02:
+                  virtual: true
+                LclLnxLabK8sW03:
+                  virtual: true
+        
+        k8s_aws:
+          vars:
+            k8s_cluster: "aws"
+            attached_networks: ["lab02"]
+            cni: "calico"
+            deploys:
+              GitLab:
+                postgresql:
+                  host: "lcllnxprdpsql01.quintellarosa.home"
+                  port: 5432
+                  sslmode: "prefer"
+                  database: "gitlabhq_production"
+                  user: "gitlab"
+          children:
+            k8s_aws_masters:
+              vars:
+                k8s_role: "master"
+              hosts:
+                AWSLnxPrdK8sM01:
+                  virtual: false
+                  allow_running_pods: true
