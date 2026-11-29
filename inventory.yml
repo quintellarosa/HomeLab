@@ -1,4 +1,5 @@
 all:
+
   vars:
 
     domain: "quintellarosa.home"
@@ -53,6 +54,9 @@ all:
       hosts:
         
         DellPrecision7550:
+          os:
+            name: "Ubuntu"
+            version: "26.04"
 
 
     VirtualMachines:
@@ -63,7 +67,8 @@ all:
 
       hosts:
       
-        LclWinLabDCtl01
+        LclWinLabDCtl01:
+          start_on_host_boot: true
           architecture:
             name: x86_64
             alias: amd64
@@ -75,16 +80,35 @@ all:
             amount: 8192
             unit: MiB
             shared: false
+          chipset: q35
+          firmware: 
+            type: UEFI
+            #path: /usr/share/OVMF/OVMF_CODE.fd            
           pci:
-            ssd:
+            device0:
+              driver: virtio
+              type: disk
+              alias: "hostdev0"
+              domain: 0x0000
+              bus: 0x04
+              slot: 0x00
+              function: 0x0              
           network:
             nic01:
-              attached_to: "lab01"
+              source: "lab01"
+              device_model: virtio-net-pci
               mac_address: "56:54:00:01:02"
+          os:
+            name: "Windows"
+            version: "Server 2025"
 
-              
-            
 
+
+    ########################
+    ## Personal Computers ##
+    ########################
+
+    Windows:
 
     UbuntuDesktops: # Ubuntu with Gnome
       
@@ -110,9 +134,13 @@ all:
         DellPrecision7550:
           create_networks:
             - "lab01"
- 
+
+
+    ###################
+    ##    Servers    ##
+    ################### 
            
-    DomainControllers:
+    WindowsDomainServices:
       vars:
 
         ansible_connection: ssh
@@ -122,24 +150,14 @@ all:
       
       hosts:
         
-        LclWinLabDmnCtl:
-          virtual: true
-          ansible_host: "{{ networks[attached_networks[0]].dns.primary }}"
-          attached_networks:
-            - "lab01"
+        LclWinLabDCtl01:
+
 
     PostgreSQL:
       hosts:
 
         LclLnxLabPSQL01:
-          virtual: true
           ansible_host: "192.168.1.21"
-          attached_networks:
-            - "lab01"
-
-        LclLnxPrdPSQL01:
-          virtual: false
-          ansible_host: "192.168.0.21"
 
     KubernetesClusters:
       children:
