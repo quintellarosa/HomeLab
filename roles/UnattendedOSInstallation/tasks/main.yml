@@ -1,0 +1,294 @@
+---
+- name: Ensure OS family is supported by UnattendedOSInstallation role
+  ansible.builtin.assert:
+    that:
+      - ansible_facts['os_family'] in ['Debian', 'RedHat', 'Suse']
+    fail_msg: "Unsupported OS family '{{ ansible_facts['os_family'] }}' for UnattendedOSInstallation role (supported: Debian, RedHat, Suse)."
+
+- name: Verify global 'iso_images' catalog is defined in inventory
+  ansible.builtin.assert:
+    that:
+      - iso_images is defined
+      - iso_images is mapping
+      - iso_images.architecture is defined
+      - iso_images.architecture[unattended_iso_arch] is defined
+    fail_msg: >-
+      Global inventory variable 'iso_images.architecture.{{ unattended_iso_arch }}' is missing.
+      Define 'iso_images' under 'all.vars' in inventory.yml.
+
+- name: Install ISO remastering and metadata inspection tools
+  ansible.builtin.package:
+    name: "{{ unattended_iso_packages_by_family[ansible_facts['os_family']] }}"
+    state: present
+
+- name: Ensure output ISO directory exists
+  ansible.builtin.file:
+    path: "{{ unattended_iso_output_dir }}"
+    state: directory
+    owner: "{{ unattended_iso_owner }}"
+    group: "{{ unattended_iso_owner }}"
+    mode: "0755"
+
+- name: Check if controller SSH public key exists
+  ansible.builtin.stat:
+    path: "{{ unattended_iso_ssh_pubkey_path }}"
+  register: _unattended_iso_ssh_pubkey_stat
+
+- name: Read controller SSH public key for guest injection
+  ansible.builtin.slurp:
+    path: "{{ unattended_iso_ssh_pubkey_path }}"
+  register: _unattended_iso_ssh_pubkey_raw
+  when: _unattended_iso_ssh_pubkey_stat.stat.exists
+
+- name: Record SSH public key fact for unattended templates
+  ansible.builtin.set_fact:
+    _unattended_iso_ssh_pubkey: >-
+      {{
+        (_unattended_iso_ssh_pubkey_raw.content | b64decode | trim)
+        if (_unattended_iso_ssh_pubkey_stat.stat.exists | default(false))
+        else ''
+      }}
+
+- name: Derive deterministic SHA-512 password hash for Linux unattended templates
+  when: (unattended_iso_linux_password | length) > 0
+  no_log: true
+  ansible.builtin.command:
+    argv:
+      - python3
+      - -c
+      - |
+        import hashlib
+        import subprocess
+        import sys
+
+        pw = sys.argv[1]
+        salt = hashlib.sha256(pw.encode("utf-8")).hexdigest()[:16]
+        out = subprocess.check_output(
+            ["openssl", "passwd", "-6", "-salt", salt, "-stdin"],
+            input=pw + "\n",
+            text=True,
+        ).strip()
+        print(out)
+      - "{{ unattended_iso_linux_password }}"
+  register: _unattended_iso_linux_pw_hash_cmd
+  changed_when: false
+  check_mode: false
+
+- name: Record Linux password hash fact
+  no_log: true
+  ansible.builtin.set_fact:
+    _unattended_iso_linux_pw_hash: "{{ _unattended_iso_linux_pw_hash_cmd.stdout | default('') | trim }}"
+
+- name: Discover downloaded ISOs (metadata + source_globs, newest mtime wins) and build serial plan
+  ansible.builtin.command:
+    argv:
+      - python3
+      - -c
+      - |
+        import fnmatch
+        import json
+        import os
+        import re
+        import shutil
+        import subprocess
+        import sys
+
+        arch_tree_json, source_dir, output_dir, only_json, auto_dl_str, force_str = sys.argv[1:7]
+        arch_tree = json.loads(arch_tree_json)
+        only_list = set(json.loads(only_json))
+        auto_dl = auto_dl_str.lower() == "true"
+        force_rebuild = force_str.lower() == "true"
+
+        # 1. Flatten catalog leaves (any dict containing 'output')
+        catalog = []
+        def walk(node, path_parts):
+            if not isinstance(node, dict):
+                return
+            if "output" in node and isinstance(node["output"], str):
+                entry = dict(node)
+                entry["catalog_id"] = "/".join(str(p) for p in path_parts)
+                catalog.append(entry)
+                return
+            for k, v in node.items():
+                walk(v, path_parts + [k])
+        walk(arch_tree, [])
+
+        # 2. Scan all *.iso files in source_dir and extract embedded ISO metadata
+        blkid_bin = shutil.which("blkid") or "/usr/sbin/blkid"
+        osinfo_bin = shutil.which("osinfo-detect")
+        scanned = []
+        if os.path.isdir(source_dir):
+            for fname in sorted(os.listdir(source_dir)):
+                if not fname.lower().endswith(".iso"):
+                    continue
+                fpath = os.path.join(source_dir, fname)
+                if not os.path.isfile(fpath):
+                    continue
+                st = os.stat(fpath)
+                label = ""
+                try:
+                    label = subprocess.check_output(
+                        [blkid_bin, "-o", "value", "-s", "LABEL", fpath],
+                        stderr=subprocess.DEVNULL,
+                        text=True,
+                    ).strip()
+                except Exception:
+                    pass
+                osinfo_out = ""
+                if osinfo_bin:
+                    try:
+                        osinfo_out = subprocess.check_output(
+                            [osinfo_bin, "--type=media", fpath],
+                            stderr=subprocess.DEVNULL,
+                            text=True,
+                        ).strip()
+                    except Exception:
+                        pass
+                scanned.append({
+                    "path": fpath,
+                    "filename": fname,
+                    "mtime": st.st_mtime,
+                    "size": st.st_size,
+                    "label": label,
+                    "osinfo": osinfo_out,
+                })
+
+        # 3. Match each catalog entry: Pass 1 = metadata label_regex, Pass 2 = source_globs, tie-breaker = newest mtime
+        plan = []
+        skipped = []
+        for entry in catalog:
+            out_name = entry["output"]
+            if only_list and out_name not in only_list and entry["catalog_id"] not in only_list:
+                continue
+
+            out_path = os.path.join(output_dir, out_name)
+            meta_path = os.path.join(output_dir, f".{out_name}.meta.json")
+            out_exists = os.path.isfile(out_path)
+
+            label_rx = entry.get("label_regex") or ""
+            globs = entry.get("source_globs") or []
+            if isinstance(globs, str):
+                globs = [globs]
+
+            matches = []
+            match_method = ""
+            if label_rx:
+                rx = re.compile(label_rx, re.IGNORECASE)
+                matches = [s for s in scanned if s["label"] and rx.search(s["label"])]
+                if matches:
+                    match_method = "metadata_label"
+
+            if not matches and globs:
+                seen = set()
+                for s in scanned:
+                    fn_low = s["filename"].lower()
+                    for g in globs:
+                        if fnmatch.fnmatch(fn_low, g.lower()):
+                            if s["path"] not in seen:
+                                matches.append(s)
+                                seen.add(s["path"])
+                            break
+                if matches:
+                    match_method = "source_glob"
+
+            chosen = None
+            if matches:
+                matches.sort(key=lambda s: s["mtime"], reverse=True)
+                chosen = matches[0]
+
+            url = (entry.get("url") or "").strip()
+            needs_download = False
+            download_dest = ""
+            if not chosen:
+                if out_exists and not force_rebuild:
+                    skipped.append({
+                        "catalog_id": entry["catalog_id"],
+                        "output": out_name,
+                        "reason": "already_baked_no_source_in_downloads",
+                    })
+                    continue
+                if url and auto_dl:
+                    needs_download = True
+                    download_dest = os.path.join(source_dir, os.path.basename(url))
+                    match_method = "public_url"
+                else:
+                    skipped.append({
+                        "catalog_id": entry["catalog_id"],
+                        "output": out_name,
+                        "reason": "no_matching_source_iso_found",
+                    })
+                    continue
+
+            plan.append({
+                "catalog_id": entry["catalog_id"],
+                "output": out_name,
+                "output_path": out_path,
+                "meta_path": meta_path,
+                "builder": entry.get("builder", ""),
+                "wim_image_name": entry.get("wim_image_name", ""),
+                "wim_index": entry.get("wim_index", 2),
+                "virtio_os_dir": entry.get("virtio_os_dir", "2k25"),
+                "match_method": match_method,
+                "source_path": chosen["path"] if chosen else download_dest,
+                "source_label": chosen["label"] if chosen else "",
+                "source_mtime": chosen["mtime"] if chosen else 0,
+                "source_size": chosen["size"] if chosen else 0,
+                "needs_download": needs_download,
+                "download_url": url,
+            })
+
+        print(json.dumps({"scanned_count": len(scanned), "plan": plan, "skipped": skipped}))
+      - "{{ iso_images.architecture[unattended_iso_arch] | to_json }}"
+      - "{{ unattended_iso_source_dir }}"
+      - "{{ unattended_iso_output_dir }}"
+      - "{{ unattended_iso_only | to_json }}"
+      - "{{ unattended_iso_auto_download | string }}"
+      - "{{ unattended_iso_force_rebuild | string }}"
+  register: _unattended_iso_discovery_cmd
+  changed_when: false
+  check_mode: false
+
+- name: Parse ISO discovery plan
+  ansible.builtin.set_fact:
+    _unattended_iso_discovery: "{{ _unattended_iso_discovery_cmd.stdout | from_json }}"
+
+- name: Display ISO discovery summary
+  ansible.builtin.debug:
+    msg: >-
+      Scanned {{ _unattended_iso_discovery.scanned_count }} ISO(s) in '{{ unattended_iso_source_dir }}'.
+      Matched for serial processing: {{ _unattended_iso_discovery.plan | map(attribute='output') | list }}.
+      Skipped: {{ _unattended_iso_discovery.skipped | map(attribute='output') | list }}.
+
+- name: Verify vault passwords are set for matched OS builders
+  ansible.builtin.assert:
+    that:
+      - >-
+        ('windows' not in (_unattended_iso_discovery.plan | map(attribute='builder') | list))
+        or ((unattended_iso_windows_admin_password | length) >= 8)
+      - >-
+        (('kickstart' not in (_unattended_iso_discovery.plan | map(attribute='builder') | list))
+         and ('autoinstall' not in (_unattended_iso_discovery.plan | map(attribute='builder') | list)))
+        or ((unattended_iso_linux_password | length) >= 8)
+    fail_msg: >-
+      Missing VM admin password(s) in vault/vault.yml for matched OS builders.
+      Set 'vault_vm_windows_admin_password' (for Windows ISOs) and/or 'vault_vm_linux_password'
+      (for RHEL/Alma/Rocky/Fedora/Ubuntu ISOs) >= 8 chars in vault/vault.yml.
+
+- name: Download and cache virtio-win.iso when Windows ISOs are planned
+  ansible.builtin.get_url:
+    url: "{{ unattended_iso_virtio_url }}"
+    dest: "{{ unattended_iso_virtio_cache_file }}"
+    owner: "{{ unattended_iso_owner }}"
+    group: "{{ unattended_iso_owner }}"
+    mode: "0644"
+  when:
+    - unattended_iso_include_virtio | bool
+    - "'windows' in (_unattended_iso_discovery.plan | map(attribute='builder') | list)"
+    - not ansible_check_mode
+
+- name: Process matched OS ISOs in series
+  ansible.builtin.include_tasks: bake_one.yml
+  loop: "{{ _unattended_iso_discovery.plan }}"
+  loop_control:
+    loop_var: _iso_item
+    label: "{{ _iso_item.output }} ({{ _iso_item.match_method }})"

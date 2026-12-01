@@ -2,7 +2,16 @@ all:
 
   vars:
 
+    ##################################################
+    ##                    Domain                    ##
+    ##################################################
+
     domain: "quintellarosa.home"
+
+
+    ##################################################
+    ##                    Network                   ##
+    ##################################################
 
     networks:
 
@@ -43,7 +52,131 @@ all:
             start: "192.168.2.240"
             end: "192.168.2.250"
 
+    iso_images:
+      source_dir: "/home/quintellarosa/Google Drive/Downloads"
+      output_dir: "/home/quintellarosa/ISO"
+      virtio_win_url: "https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/virtio-win.iso"
+      architecture:
+        x86_64:
+          Windows:
+            Server:
+              "2025":
+                Standard:
+                  source_globs:
+                    - "*Windows*Server*2025*.iso"
+                    - "*26100*SERVER*.iso"
+                    - "*SERVER_EVAL*x64*.iso"
+                  label_regex: "^(SSS_X64FREE|SERVER_EVAL_X64FRE).*"
+                  output: "Windows Server 2025 Standard.iso"
+                  builder: "windows"
+                  wim_image_name: "Windows Server 2025 SERVERSTANDARD"
+                  wim_index: 2
+                  virtio_os_dir: "2k25"
+                Datacenter:
+                  source_globs:
+                    - "*Windows*Server*2025*.iso"
+                    - "*26100*SERVER*.iso"
+                    - "*SERVER_EVAL*x64*.iso"
+                  label_regex: "^(SSS_X64FREE|SERVER_EVAL_X64FRE).*"
+                  output: "Windows Server 2025 Datacenter.iso"
+                  builder: "windows"
+                  wim_image_name: "Windows Server 2025 SERVERDATACENTER"
+                  wim_index: 4
+                  virtio_os_dir: "2k25"
+            Desktop:
+              "11":
+                Pro:
+                  source_globs:
+                    - "*Windows*11*.iso"
+                    - "*Win11*x64*.iso"
+                  label_regex: "^(CCCOMA_X64FRE|ESD-ISO).*"
+                  output: "Windows 11 Pro.iso"
+                  builder: "windows"
+                  wim_image_name: "Windows 11 Pro"
+                  wim_index: 6
+                  virtio_os_dir: "w11"
+          RedHat:
+            Enterprise:
+              "10":
+                source_globs:
+                  - "*RedHat*10*.iso"
+                  - "*rhel-10*-x86_64-dvd.iso"
+                label_regex: "^RHEL-10-.*"
+                output: "RHEL 10.3.iso"
+                builder: "kickstart"
+              "9":
+                source_globs:
+                  - "*RedHat*9*.iso"
+                  - "*rhel-9*-x86_64-dvd.iso"
+                label_regex: "^RHEL-9-.*"
+                output: "RHEL 9.9.iso"
+                builder: "kickstart"
+          AlmaLinux:
+            Enterprise:
+              "10":
+                source_globs:
+                  - "*Alma*10*.iso"
+                  - "*AlmaLinux-10*-x86_64-dvd.iso"
+                label_regex: "^AlmaLinux-10-.*"
+                output: "AlmaLinux 10.3.iso"
+                builder: "kickstart"
+          RockyLinux:
+            Enterprise:
+              "10":
+                source_globs:
+                  - "*Rocky*10*.iso"
+                  - "*Rocky-10*-x86_64-dvd.iso"
+                label_regex: "^Rocky-10-.*"
+                output: "Rocky Linux 10.3.iso"
+                builder: "kickstart"
+          Fedora:
+            Workstation:
+              "45":
+                source_globs:
+                  - "*Fedora*45*.iso"
+                  - "*Fedora-Workstation-Live-45*.iso"
+                label_regex: "^Fedora-WS-Live-45.*"
+                output: "Fedora Workstation 45.iso"
+                builder: "kickstart"
+          Ubuntu:
+            Desktop:
+              "26.04":
+                source_globs:
+                  - "*[Uu]buntu*26.04*[Dd]esktop*.iso"
+                label_regex: "^Ubuntu 26\\.04.*amd64$"
+                url: ""
+                output: "Ubuntu 26.04 Desktop.iso"
+                builder: "autoinstall"
+              "26.10":
+                source_globs:
+                  - "*[Uu]buntu*26.10*[Dd]esktop*.iso"
+                label_regex: "^Ubuntu 26\\.10.*amd64$"
+                url: ""
+                output: "Ubuntu 26.10 Desktop.iso"
+                builder: "autoinstall"
+            Server:
+              "26.04":
+                source_globs:
+                  - "*[Uu]buntu*[Ss]erver*26.04*.iso"
+                  - "*ubuntu-26.04*-live-server-amd64.iso"
+                label_regex: "^Ubuntu-Server 26\\.04.*amd64$"
+                url: "https://releases.ubuntu.com/26.04/ubuntu-26.04.1-live-server-amd64.iso"
+                output: "Ubuntu 26.04 Server.iso"
+                builder: "autoinstall"
+              "26.10":
+                source_globs:
+                  - "*[Uu]buntu*[Ss]erver*26.10*.iso"
+                  - "*ubuntu-26.10*-live-server-amd64.iso"
+                label_regex: "^Ubuntu-Server 26\\.10.*amd64$"
+                url: ""
+                output: "Ubuntu 26.10 Server.iso"
+                builder: "autoinstall"
+
   children:
+
+    ##################################################
+    ##                Physical Machines             ##
+    ##################################################
 
     PhysicalMachines:
     
@@ -59,6 +192,10 @@ all:
             version: "26.04"
 
 
+    ##################################################
+    ##                Virtual Machines              ##
+    ##################################################
+
     VirtualMachines:
 
       vars:
@@ -68,6 +205,7 @@ all:
       hosts:
       
         LclWinLabDCtl01:
+          hypervisor: "DellPrecision7550"
           start_on_host_boot: true
           architecture:
             name: x86_64
@@ -85,30 +223,88 @@ all:
             type: UEFI
             #path: /usr/share/OVMF/OVMF_CODE.fd            
           pci:
-            device0:
-              driver: virtio
-              type: disk
-              alias: "hostdev0"
-              domain: 0x0000
-              bus: 0x04
-              slot: 0x00
-              function: 0x0              
+            device0: Samsung PM9A1
           network:
             nic01:
               source: "lab01"
               device_model: virtio-net-pci
-              mac_address: "56:54:00:01:02"
+              mac_address: "56:54:00:00:01:02"
           os:
+            manufacturer: "Microsoft"
             name: "Windows"
-            version: "Server 2025"
+            family: "Server"
+            version: "2025"
+            edition: "Standard"
+            iso: "Windows Server 2025.iso"
+
+
+        LclLnxLabIPAM01:
+          hypervisor: "DellPrecision7550"
+          start_on_host_boot: true
+          architecture:
+            name: x86_64
+            alias: amd64
+          cpu:
+            sockets: 1
+            cores: 2
+            threads: 2
+          ram:
+            amount: 4096
+            unit: MiB
+            shared: false
+          chipset: q35
+          firmware: 
+            type: UEFI
+          disks:
+            disk01:
+              size: 20
+              unit: GiB
+          network:
+            nic01:
+              source: "lab01"
+              device_model: virtio-net-pci
+              mac_address: "56:54:00:00:01:03"
+          os:
+            Manufacturer: "RedHat"
+            name: "RedHat"
+            version: "10"
+            iso: "RHEL 10.3.iso"
+
+        LclLnxLabPSQL01:
+          hypervisor: "DellPrecision7550"
+          start_on_host_boot: true
+          architecture:
+            name: x86_64
+            alias: amd64
+          cpu:
+            sockets: 1
+            cores: 2
+            threads: 2
+          ram:
+            amount: 4096
+            unit: MiB
+            shared: false
+          chipset: q35
+          firmware: 
+            type: UEFI
+          disks:
+            disk01:
+              size: 20
+              unit: GiB
+          network:
+            nic01:
+              source: "lab01"
+              device_model: virtio-net-pci
+              mac_address: "56:54:00:00:01:15"
+          os:
+            name: "RedHat"
+            version: "10.2"
 
 
 
-    ########################
-    ## Personal Computers ##
-    ########################
-
-    Windows:
+    ##################################################
+    ##                  Workstations                ##
+    ##################################################
 
     UbuntuDesktops: # Ubuntu with Gnome
       
@@ -136,11 +332,11 @@ all:
             - "lab01"
 
 
-    ###################
-    ##    Servers    ##
-    ################### 
-           
-    WindowsDomainServices:
+    ##################################################
+    ##                    Servers                   ##
+    ##################################################
+    
+    WindowsDomainServices: # DHCP, DNS and Active Directory
       vars:
 
         ansible_connection: ssh
@@ -195,6 +391,8 @@ all:
                 k8s_role: "master"
               hosts:
                 DellPrecision7550:
+                  allow_running_pods: true
+                  bind_to_interface: "lab01"
 
         k8s_main:
           vars:

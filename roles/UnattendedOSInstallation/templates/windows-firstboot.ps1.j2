@@ -1,0 +1,48 @@
+# Managed by Ansible (UnattendedOSInstallation role) - HomeLab Windows first-boot provisioning
+$ErrorActionPreference = 'Continue'
+Start-Transcript -Path 'C:\Windows\Temp\homelab-firstboot.log' -Append
+
+$ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+
+# 1. Install VirtIO Guest Tools and QEMU Guest Agent if bundled on the ISO
+foreach ($MsiName in @('virtio-win-gt-x64.msi', 'qemu-ga-x86_64.msi')) {
+    $MsiPath = Join-Path $ScriptDir $MsiName
+    if (Test-Path $MsiPath) {
+        Start-Process -FilePath 'msiexec.exe' -ArgumentList '/i', "`"$MsiPath`"", '/qn', '/norestart' -Wait
+    }
+}
+
+# 2. Install and enable OpenSSH Server for Ansible SSH management
+$SshCap = Get-WindowsCapability -Online | Where-Object { $_.Name -like 'OpenSSH.Server*' } | Select-Object -First 1
+if ($SshCap -and $SshCap.State -ne 'Installed') {
+    Add-WindowsCapability -Online -Name $SshCap.Name
+}
+
+if (Get-Service -Name 'sshd' -ErrorAction SilentlyContinue) {
+    Set-Service -Name 'sshd' -StartupType Automatic
+    Start-Service -Name 'sshd'
+}
+
+# 3. Ensure OpenSSH inbound firewall rule is enabled on all profiles
+$FwRule = Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue
+if ($FwRule) {
+    Set-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -Enabled True -Profile Any
+} else {
+    New-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -DisplayName 'OpenSSH Server (sshd)' -Enabled True -Direction Inbound -Protocol TCP -Action Allow -LocalPort 22 -Profile Any
+}
+
+# 4. Set PowerShell as default OpenSSH shell (matches inventory ansible_shell_type: powershell)
+New-ItemProperty -Path 'HKLM:\SOFTWARE\OpenSSH' -Name 'DefaultShell' -Value 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' -PropertyType String -Force | Out-Null
+
+# 5. Authorize HomeLab Ansible controller SSH public key for Administrators
+$PubKey = @'
+{{ _unattended_iso_ssh_pubkey | trim }}
+'@
+if ($PubKey.Trim().Length -gt 0) {
+    $AuthKeysPath = 'C:\ProgramData\ssh\administrators_authorized_keys'
+    New-Item -ItemType Directory -Path (Split-Path $AuthKeysPath) -Force | Out-Null
+    Set-Content -Path $AuthKeysPath -Value $PubKey.Trim() -Encoding Ascii
+    icacls.exe $AuthKeysPath /inheritance:r /grant 'Administrators:F' /grant 'SYSTEM:F' | Out-Null
+}
+
+Stop-Transcript
