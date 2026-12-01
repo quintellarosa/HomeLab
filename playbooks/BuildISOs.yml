@@ -1,0 +1,20 @@
+---
+# Build unattended OS ISO images from downloaded source ISOs in series
+#
+# Run all matched ISOs:
+#   ansible-playbook playbooks/BuildISOs.yml -K --ask-vault-pass
+#
+# Build only specific ISO(s):
+#   ansible-playbook playbooks/BuildISOs.yml -K --ask-vault-pass -e '{"unattended_iso_only": ["Ubuntu 26.04 Server.iso"]}'
+#
+# Force rebuild even when already up to date:
+#   ansible-playbook playbooks/BuildISOs.yml -K --ask-vault-pass -e "unattended_iso_force_rebuild=true"
+- name: Build unattended OS ISO images
+  hosts: LibvirtHypervisors
+  become: true
+  gather_facts: true
+  vars_files:
+    - ../vault/vault.yml
+
+  roles:
+    - UnattendedOSInstallation

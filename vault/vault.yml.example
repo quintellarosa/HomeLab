@@ -33,3 +33,7 @@ vault_backstage_pg_password: "CHANGE_ME_StrongBackstageDbPass2026"
 vault_argocd_admin_password: "CHANGE_ME_StrongArgoCdAdmin2026"
 # Optional: leave unset to auto-provision and sync from Keycloak
 # vault_argocd_oidc_client_secret: "CHANGE_ME_ArgoCdOidcClientSecret2026"
+
+# Unattended OS ISO Builder (default VM admin credentials baked into unattended ISOs)
+vault_vm_windows_admin_password: "CHANGE_ME_StrongWinVmAdmin!2026"
+vault_vm_linux_password: "CHANGE_ME_StrongLinuxVmPass!2026"
