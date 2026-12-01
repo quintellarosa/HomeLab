@@ -224,7 +224,7 @@ all:
             #path: /usr/share/OVMF/OVMF_CODE.fd            
           pci:
             device0: Samsung PM9A1
-          network:
+          nics:
             nic01:
               source: "lab01"
               device_model: virtio-net-pci
@@ -235,7 +235,7 @@ all:
             family: "Server"
             version: "2025"
             edition: "Standard"
-            iso: "Windows Server 2025.iso"
+            iso: "Windows Server 2025 Standard.iso"
 
 
         LclLnxLabIPAM01:
@@ -259,13 +259,13 @@ all:
             disk01:
               size: 20
               unit: GiB
-          network:
+          nics:
             nic01:
               source: "lab01"
               device_model: virtio-net-pci
               mac_address: "56:54:00:00:01:03"
           os:
-            Manufacturer: "RedHat"
+            manufacturer: "RedHat"
             name: "RedHat"
             version: "10"
             iso: "RHEL 10.3.iso"
@@ -291,14 +291,16 @@ all:
             disk01:
               size: 20
               unit: GiB
-          network:
+          nics:
             nic01:
               source: "lab01"
               device_model: virtio-net-pci
               mac_address: "56:54:00:00:01:15"
           os:
+            manufacturer: "RedHat"
             name: "RedHat"
-            version: "10.2"
+            version: "10"
+            iso: "RHEL 10.3.iso"
 
 
 
@@ -311,7 +313,6 @@ all:
       hosts:
 
         DellPrecision7550:
-          virtual: false
           ansible_connection: local
           # Ubuntu 26.04 defaults /usr/bin/sudo to sudo-rs; use sudo.ws when present, standard sudo on RedHat/other distros.
           ansible_become_exe: "{{ 'sudo.ws' if (lookup('ansible.builtin.fileglob', '/usr/bin/sudo.ws') | length > 0) else 'sudo' }}"
@@ -322,7 +323,6 @@ all:
       hosts:
         
         DellPrecision7550:
-          virtual: false
 
     LibvirtHypervisors:
       hosts:
@@ -347,10 +347,13 @@ all:
       hosts:
         
         LclWinLabDCtl01:
+          ansible_host: "{{ networks[nics.nic01.source].dns.primary }}"
 
 
     PostgreSQL:
       hosts:
+
+        DellPrecision7550:
 
         LclLnxLabPSQL01:
           ansible_host: "192.168.1.21"
@@ -364,34 +367,45 @@ all:
             attached_networks: ["lab01"]
             cni: "cilium"
             deploys:
+              AWX:
+                postgresql:
+                  host: "{{ networks.lab01.gateway }}"
+                  port: 5432
+                  sslmode: "prefer"
+                  database: "awx"
+                  user: "awx"
+              GitLab:
+                postgresql:
+                  host: "{{ networks.lab01.gateway }}"
+                  port: 5432
+                  sslmode: "prefer"
+                  database: "gitlabhq_production"
+                  user: "gitlab"
               Keycloak:
                 postgresql:
-                  host: "lcllnxlabpsql01.quintellarosa.home"
+                  host: "{{ networks.lab01.gateway }}"
                   port: 5432
                   sslmode: "prefer"
                   database: "keycloak"
                   user: "keycloak"
               Backstage:
                 postgresql:
-                  host: "lcllnxlabpsql01.quintellarosa.home"
+                  host: "{{ networks.lab01.gateway }}"
                   port: 5432
                   sslmode: "prefer"
                   database: "backstage"
                   user: "backstage"
-              AWX:
-                postgresql:
-                  host: "lcllnxlabpsql01.quintellarosa.home"
-                  port: 5432
-                  sslmode: "prefer"
-                  database: "awx"
-                  user: "awx"
+              ArgoCD: {}
               RomM:
                 postgresql:
-                  host: "lcllnxlabpsql01.quintellarosa.home"
+                  host: "{{ networks.lab01.gateway }}"
                   port: 5432
                   sslmode: "prefer"
                   database: "romm"
                   user: "romm"
+                library:
+                  host_path: "/home/quintellarosa/Google Drive/Games"
+                  folder_structure: "B"
           children:
             k8s_local_master:
               vars:

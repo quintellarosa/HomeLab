@@ -32,7 +32,7 @@
 - name: Authorize DHCP Server in Active Directory when running on a Domain Controller
   ansible.windows.win_powershell:
     parameters:
-      ServerIp: "{{ network.dns.primary }}"
+      ServerIp: "{{ win_dhcp_dns_servers[0] }}"
     script: |
       param([string]$ServerIp)
       $cs = Get-CimInstance -ClassName Win32_ComputerSystem

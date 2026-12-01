@@ -1,8 +1,8 @@
 ---
-# Active Directory forest / domain settings derived from global inventory 'network'
-win_ad_domain_name: "{{ network.domain }}"
-# NetBIOS name must be <= 15 chars, single label (defaults to uppercase first label of network.domain)
-win_ad_netbios_name: "{{ (network.domain.split('.')[0][:15]) | upper }}"
+# Active Directory forest / domain settings derived from global inventory 'domain'
+win_ad_domain_name: "{{ domain }}"
+# NetBIOS name must be <= 15 chars, single label (defaults to uppercase first label of domain)
+win_ad_netbios_name: "{{ (domain.split('.')[0][:15]) | upper }}"
 
 # Provided via Ansible Vault (vault/vault.yml -> vault_win_ad_safe_mode_password)
 win_ad_safe_mode_password: "{{ vault_win_ad_safe_mode_password | default('') }}"

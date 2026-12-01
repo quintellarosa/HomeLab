@@ -1,6 +1,15 @@
 ---
 postgresql_bind_libvirt_nic: true
-postgresql_libvirt_network_name: "default"
+# Inventory 'bind_to_interface' / 'create_networks' / 'attached_networks' prevail; falls back to 'default'
+postgresql_libvirt_network_name: >-
+  {{
+    bind_to_interface
+    | default(
+        (create_networks | default([]) | first)
+        | default((attached_networks | default([]) | first) | default('default', true), true),
+        true
+      )
+  }}
 postgresql_libvirt_autostart_network: true
 postgresql_port: 5432
 postgresql_hba_auth_method: scram-sha-256

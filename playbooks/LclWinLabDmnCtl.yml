@@ -1,5 +1,5 @@
 ---
-# Validate global 'network' inventory math locally before modifying Domain Controller
+# Validate global 'domain' and 'networks' inventory math locally before modifying Domain Controller
 - name: Validate HomeLab network configuration
   hosts: localhost
   become: false
@@ -10,7 +10,7 @@
 # Configure Windows Server 2025 Domain Controller core services (AD DS -> DNS -> DHCP)
 # Run with: ansible-playbook playbooks/LclWinLabDmnCtl.yml --ask-vault-pass
 - name: Configure Domain Controller (AD DS, DNS, and DHCP)
-  hosts: DomainControllers
+  hosts: WindowsDomainServices
   gather_facts: true
   vars_files:
     - ../vault/vault.yml

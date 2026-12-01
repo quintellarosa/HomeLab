@@ -6,20 +6,17 @@
     fail_msg: "Unsupported OS family '{{ ansible_facts['os_family'] }}' for AWX role (supported: Debian, RedHat, Suse)."
 
 # ---------------------------------------------------------------------------
-# 1. Verify global 'postgresql' config and running Kubernetes Master + AWX CRD
+# 1. Verify AWX PostgreSQL config and running Kubernetes Master + AWX CRD
 # ---------------------------------------------------------------------------
-- name: Verify global 'postgresql.awx' inventory variable is defined
+- name: Verify AWX PostgreSQL connection settings are defined
   ansible.builtin.assert:
     that:
-      - postgresql is defined
-      - postgresql is mapping
-      - postgresql.awx is defined
-      - postgresql.awx is mapping
       - awx_pg_host | default('') | length > 0
       - awx_pg_database | default('') | length > 0
       - awx_pg_user | default('') | length > 0
     fail_msg: >-
-      Global inventory variable 'postgresql.awx' is missing required fields (host, port, database, user).
+      AWX PostgreSQL settings are missing required fields (host, port, database, user).
+      Define 'deploys.AWX.postgresql' under the cluster in inventory.yml.
 
 - name: Check Kubernetes master files on target host
   ansible.builtin.stat:

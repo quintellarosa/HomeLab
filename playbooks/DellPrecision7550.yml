@@ -34,10 +34,4 @@
     - K8sCertManager
     - K8sStorageClass
     - SplitDNS
-    - AWXOperator
-    - AWX
-    - GitLabCEOmnibus
-    - Keycloak
-    - Backstage
-    - ArgoCD
-    - RomM
+    - K8sDeploys

@@ -1,12 +1,38 @@
 ---
+# Object-like role defaults recursively overridden by inventory 'deploys.GitLab' / 'deploys.GitLabCEOmnibus' (inventory prevails)
+_gitlab_primary_network: "{{ bind_to_interface | default((attached_networks | default([]) | first) | default((create_networks | default([]) | first) | default('', true), true), true) }}"
+gitlab_deploy_defaults:
+  name: "gitlab"
+  namespace: "gitlab"
+  image: "gitlab/gitlab-ce:19.6.2-ce.0"
+  hostname: "gitlab.{{ domain }}"
+  postgresql:
+    host: "{{ networks[_gitlab_primary_network].gateway if (networks is defined and (_gitlab_primary_network in networks)) else '' }}"
+    port: 5432
+    database: "gitlabhq_production"
+    user: "gitlab"
+    sslmode: "prefer"
+
+_gitlab_inventory_deploy: >-
+  {{
+    deploys.GitLabCEOmnibus
+    if (deploys is defined and deploys is mapping and deploys.GitLabCEOmnibus is defined and deploys.GitLabCEOmnibus is mapping)
+    else (
+      deploys.GitLab
+      if (deploys is defined and deploys is mapping and deploys.GitLab is defined and deploys.GitLab is mapping)
+      else {}
+    )
+  }}
+_gitlab_cfg: "{{ gitlab_deploy_defaults | combine(_gitlab_inventory_deploy, recursive=True) }}"
+
 # GitLab CE Omnibus image & Kubernetes placement
-gitlab_name: "gitlab"
-gitlab_namespace: "gitlab"
-gitlab_image: "gitlab/gitlab-ce:19.6.2-ce.0"
+gitlab_name: "{{ _gitlab_cfg.name }}"
+gitlab_namespace: "{{ _gitlab_cfg.namespace }}"
+gitlab_image: "{{ _gitlab_cfg.image }}"
 gitlab_manifest_dir: "/etc/kubernetes/gitlab"
 
-# Web UI & TLS settings (follows global inventory 'network.domain')
-gitlab_hostname: "gitlab.{{ network.domain }}"
+# Web UI & TLS settings (follows global inventory 'domain')
+gitlab_hostname: "{{ _gitlab_cfg.hostname }}"
 gitlab_ingress_class_name: "cilium"
 gitlab_cert_manager_issuer: "homelab-ca"
 gitlab_tls_secret_name: "{{ gitlab_name }}-tls-secret"
@@ -14,12 +40,12 @@ gitlab_tls_secret_name: "{{ gitlab_name }}-tls-secret"
 # Initial root user password (provided via vault/vault.yml -> vault_gitlab_root_password)
 gitlab_root_password: "{{ vault_gitlab_root_password | default('') }}"
 
-# External PostgreSQL connection settings (derived from per-service 'postgresql.gitlab' in inventory.yml)
-gitlab_pg_host: "{{ postgresql.gitlab.host }}"
-gitlab_pg_port: "{{ postgresql.gitlab.port | default(5432) }}"
-gitlab_pg_database: "{{ postgresql.gitlab.database | default('gitlabhq_production') }}"
-gitlab_pg_user: "{{ postgresql.gitlab.user | default('gitlab') }}"
-gitlab_pg_sslmode: "{{ postgresql.gitlab.sslmode | default('prefer') }}"
+# External PostgreSQL connection settings (derived from inventory 'deploys.GitLab.postgresql')
+gitlab_pg_host: "{{ _gitlab_cfg.postgresql.host }}"
+gitlab_pg_port: "{{ _gitlab_cfg.postgresql.port }}"
+gitlab_pg_database: "{{ _gitlab_cfg.postgresql.database }}"
+gitlab_pg_user: "{{ _gitlab_cfg.postgresql.user }}"
+gitlab_pg_sslmode: "{{ _gitlab_cfg.postgresql.sslmode }}"
 gitlab_pg_password: "{{ vault_gitlab_pg_password | default('') }}"
 
 # Local PostgreSQL automation (only runs when postgresql.host points to this host; leaves PostgreSQL role untouched)

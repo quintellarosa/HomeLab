@@ -1,27 +1,36 @@
 ---
-# Authoritative domain and network values derived from global inventory 'network'
-win_dns_domain: "{{ network.domain }}"
-win_dns_network_base: "{{ network.base }}"
-win_dns_prefix_length: "{{ network.prefix_length | int }}"
+# Resolve this Domain Controller's primary network from inventory 'nics' / 'attached_networks' (inventory prevails)
+_win_dns_net_name: >-
+  {{
+    (nics.values() | list | first).source
+    if (nics is defined and nics is mapping and (nics | length > 0))
+    else ((attached_networks | default([]) | first) | default((networks.keys() | list | first), true))
+  }}
+_win_dns_net: "{{ networks[_win_dns_net_name] }}"
+
+# Authoritative domain and network values derived from global inventory 'domain' and 'networks'
+win_dns_domain: "{{ domain }}"
+win_dns_network_base: "{{ _win_dns_net.base }}"
+win_dns_prefix_length: "{{ _win_dns_net.prefix_length | int }}"
 
 # Upstream DNS forwarders for non-local internet queries.
-# Uses network.dns.secondary (8.8.8.8) plus optional Cloudflare (1.1.1.1) for redundancy.
+# Uses networks.<net>.dns.secondary (8.8.8.8) plus optional Cloudflare (1.1.1.1) for redundancy.
 win_dns_extra_forwarders:
   - "1.1.1.1"
 win_dns_forwarders: >-
   {{
     (
-      ([network.dns.secondary] if (network.dns.secondary | default('') | length > 0) else [])
+      ([_win_dns_net.dns.secondary] if (_win_dns_net.dns.secondary | default('') | length > 0) else [])
       + (win_dns_extra_forwarders | default([]))
     ) | unique | list
   }}
 
-# Wildcard '*' A record pointing *.quintellarosa.home to Cilium Ingress (MetalLB start IP)
+# Wildcard '*' A record pointing *.quintellarosa.home to Cilium Ingress (load_balancers start IP)
 win_dns_configure_wildcard: true
 win_dns_wildcard_ip: >-
   {{
-    network.ranges.metallb.start
-    if (network.ranges is defined and network.ranges.metallb is defined)
+    _win_dns_net.dhcp.load_balancers.start
+    if (_win_dns_net.dhcp is defined and _win_dns_net.dhcp.load_balancers is defined)
     else ''
   }}
 

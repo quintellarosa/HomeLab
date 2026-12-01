@@ -1,12 +1,46 @@
 ---
+# Object-like role defaults recursively overridden by inventory 'deploys.Keycloak' (inventory prevails)
+_keycloak_primary_network: "{{ bind_to_interface | default((attached_networks | default([]) | first) | default((create_networks | default([]) | first) | default('', true), true), true) }}"
+keycloak_deploy_defaults:
+  name: "keycloak"
+  namespace: "keycloak"
+  image: "quay.io/keycloak/keycloak:26.8.2"
+  hostname: "keycloak.{{ domain }}"
+  realm:
+    name: "homelab"
+    display_name: "Quintella Rosa HomeLab"
+  postgresql:
+    host: "{{ networks[_keycloak_primary_network].gateway if (networks is defined and (_keycloak_primary_network in networks)) else '' }}"
+    port: 5432
+    database: "keycloak"
+    user: "keycloak"
+    sslmode: "prefer"
+  ad_ldap:
+    enabled: true
+    name: "homelab-active-directory"
+    url: "ldap://{{ networks[_keycloak_primary_network].dns.primary if (networks is defined and (_keycloak_primary_network in networks)) else '' }}:389"
+    base_dn: "{{ 'DC=' ~ (domain.split('.') | join(',DC=')) }}"
+    bind_dn: "Administrator@{{ domain }}"
+
+_keycloak_cfg: >-
+  {{
+    keycloak_deploy_defaults
+    | combine(
+        (deploys.Keycloak | default({}))
+        if (deploys is defined and deploys is mapping and deploys.Keycloak is defined and deploys.Keycloak is mapping)
+        else {},
+        recursive=True
+      )
+  }}
+
 # Keycloak identity & access management (OIDC + Active Directory Federation)
-keycloak_name: "keycloak"
-keycloak_namespace: "keycloak"
-keycloak_image: "quay.io/keycloak/keycloak:26.8.2"
+keycloak_name: "{{ _keycloak_cfg.name }}"
+keycloak_namespace: "{{ _keycloak_cfg.namespace }}"
+keycloak_image: "{{ _keycloak_cfg.image }}"
 keycloak_manifest_dir: "/etc/kubernetes/keycloak"
 
-# Web UI & TLS settings (follows global inventory 'network.domain')
-keycloak_hostname: "keycloak.{{ network.domain }}"
+# Web UI & TLS settings (follows global inventory 'domain')
+keycloak_hostname: "{{ _keycloak_cfg.hostname }}"
 keycloak_ingress_class_name: "cilium"
 keycloak_cert_manager_issuer: "homelab-ca"
 keycloak_tls_secret_name: "{{ keycloak_name }}-tls-secret"
@@ -15,15 +49,15 @@ keycloak_tls_secret_name: "{{ keycloak_name }}-tls-secret"
 keycloak_admin_user: "admin"
 keycloak_admin_password: "{{ vault_keycloak_admin_password | default('') }}"
 
-# External PostgreSQL connection settings (derived from per-service 'postgresql.keycloak' in inventory.yml)
-keycloak_pg_host: "{{ postgresql.keycloak.host }}"
-keycloak_pg_port: "{{ postgresql.keycloak.port | default(5432) }}"
-keycloak_pg_database: "{{ postgresql.keycloak.database | default('keycloak') }}"
-keycloak_pg_user: "{{ postgresql.keycloak.user | default('keycloak') }}"
-keycloak_pg_sslmode: "{{ postgresql.keycloak.sslmode | default('prefer') }}"
+# External PostgreSQL connection settings (derived from inventory 'deploys.Keycloak.postgresql')
+keycloak_pg_host: "{{ _keycloak_cfg.postgresql.host }}"
+keycloak_pg_port: "{{ _keycloak_cfg.postgresql.port }}"
+keycloak_pg_database: "{{ _keycloak_cfg.postgresql.database }}"
+keycloak_pg_user: "{{ _keycloak_cfg.postgresql.user }}"
+keycloak_pg_sslmode: "{{ _keycloak_cfg.postgresql.sslmode }}"
 keycloak_pg_password: "{{ vault_keycloak_pg_password | default('') }}"
 
-# Local PostgreSQL automation (only runs when postgresql.keycloak.host points to this host; leaves PostgreSQL role untouched)
+# Local PostgreSQL automation (only runs when postgresql.host points to this host; leaves PostgreSQL role untouched)
 keycloak_manage_local_postgres_db: true
 keycloak_pod_network_cidr: "{{ kubernetes_pod_network_cidr | default('10.244.0.0/16') }}"
 keycloak_pg_hba_auth_method: "scram-sha-256"
@@ -35,22 +69,22 @@ keycloak_ca_cert_file: "/etc/kubernetes/homelab-root-ca.crt"
 keycloak_ca_secret_name: "{{ keycloak_name }}-custom-cacert"
 
 # HomeLab Realm settings
-keycloak_realm_name: "homelab"
-keycloak_realm_display_name: "Quintella Rosa HomeLab"
+keycloak_realm_name: "{{ _keycloak_cfg.realm.name }}"
+keycloak_realm_display_name: "{{ _keycloak_cfg.realm.display_name }}"
 
-# Windows Server Active Directory LDAP Federation (targets Domain Controller at network.dns.primary)
-keycloak_ad_ldap_enabled: true
-keycloak_ad_ldap_name: "homelab-active-directory"
-keycloak_ad_ldap_url: "ldap://{{ network.dns.primary }}:389"
-keycloak_ad_base_dn: "{{ 'DC=' ~ (network.domain.split('.') | join(',DC=')) }}"
+# Windows Server Active Directory LDAP Federation (targets Domain Controller at networks.<net>.dns.primary)
+keycloak_ad_ldap_enabled: "{{ _keycloak_cfg.ad_ldap.enabled }}"
+keycloak_ad_ldap_name: "{{ _keycloak_cfg.ad_ldap.name }}"
+keycloak_ad_ldap_url: "{{ _keycloak_cfg.ad_ldap.url }}"
+keycloak_ad_base_dn: "{{ _keycloak_cfg.ad_ldap.base_dn }}"
 keycloak_ad_users_dn: "{{ keycloak_ad_base_dn }}"
-keycloak_ad_bind_dn: "Administrator@{{ network.domain }}"
+keycloak_ad_bind_dn: "{{ _keycloak_cfg.ad_ldap.bind_dn }}"
 keycloak_ad_bind_password: "{{ vault_keycloak_ad_bind_password | default('') }}"
 
 # Auto-provision confidential OIDC client for Backstage inside the HomeLab realm
 keycloak_backstage_client_enabled: true
 keycloak_backstage_client_id: "backstage"
-keycloak_backstage_hostname: "backstage.{{ network.domain }}"
+keycloak_backstage_hostname: "backstage.{{ domain }}"
 keycloak_backstage_client_secret: "{{ vault_backstage_oidc_client_secret | default('') }}"
 keycloak_backstage_oidc_secret_name: "keycloak-backstage-oidc"
 
