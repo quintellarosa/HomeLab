@@ -24,19 +24,20 @@
     - Thunderbird
     - InSync
     - KVM
-    - KVMs
+    #- KVMs
 
-    # - Docker
-    # - PostgreSQL
-    # - K8sMasterInstall
-    # - K8sCNICilium
-    # - K8sMetalLB
-    # - K8sCertManager
-    # - K8sStorageClass
-    # - SplitDNS
-    # - AWXOperator
-    # - AWX
-    # - GitLabCEOmnibus
-    # - Keycloak
-    # - Backstage
-    # - ArgoCD
+    - Docker
+    - PostgreSQL
+    - K8sMasterInstall
+    - K8sCNICilium
+    - K8sMetalLB
+    - K8sCertManager
+    - K8sStorageClass
+    - SplitDNS
+    - AWXOperator
+    - AWX
+    - GitLabCEOmnibus
+    - Keycloak
+    - Backstage
+    - ArgoCD
+    - RomM

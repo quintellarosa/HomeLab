@@ -37,3 +37,16 @@ vault_argocd_admin_password: "CHANGE_ME_StrongArgoCdAdmin2026"
 # Unattended OS ISO Builder (default VM admin credentials baked into unattended ISOs)
 vault_vm_windows_admin_password: "CHANGE_ME_StrongWinVmAdmin!2026"
 vault_vm_linux_password: "CHANGE_ME_StrongLinuxVmPass!2026"
+
+# RomM (romm.app retro game manager)
+vault_romm_pg_password: "CHANGE_ME_StrongRommDbPass2026"
+# Optional: leave unset to auto-generate JWT signing key / auto-sync Keycloak OIDC
+# vault_romm_auth_secret_key: "CHANGE_ME_64HexCharSecret"
+# vault_romm_oidc_client_secret: "CHANGE_ME_RommOidcClientSecret"
+# Optional metadata scraper API keys (Hasheous works out of the box without keys)
+# vault_romm_igdb_client_id: ""
+# vault_romm_igdb_client_secret: ""
+# vault_romm_screenscraper_user: ""
+# vault_romm_screenscraper_password: ""
+# vault_romm_steamgriddb_api_key: ""
+# vault_romm_retroachievements_api_key: ""
