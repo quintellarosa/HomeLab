@@ -385,6 +385,13 @@ all:
                   sslmode: "prefer"
                   database: "awx"
                   user: "awx"
+              RomM:
+                postgresql:
+                  host: "lcllnxlabpsql01.quintellarosa.home"
+                  port: 5432
+                  sslmode: "prefer"
+                  database: "romm"
+                  user: "romm"
           children:
             k8s_local_master:
               vars:

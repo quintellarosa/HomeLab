@@ -1,0 +1,95 @@
+---
+# RomM (romm.app) retro game library manager & web emulator
+romm_name: "romm"
+romm_namespace: "romm"
+romm_image: "rommapp/romm:5.4.1"
+romm_manifest_dir: "/etc/kubernetes/romm"
+romm_port: 8080
+romm_owner: "{{ target_user | default(lookup('ansible.builtin.env', 'SUDO_USER') or lookup('ansible.builtin.env', 'USER'), true) }}"
+
+# Domain, Web UI & TLS settings (supports top-level 'domain' or legacy 'network.domain')
+romm_domain: "{{ domain | default((network.domain if (network is defined and network.domain is defined) else 'quintellarosa.home')) }}"
+romm_hostname: "romm.{{ romm_domain }}"
+romm_keycloak_hostname: "keycloak.{{ romm_domain }}"
+romm_ingress_class_name: "cilium"
+romm_cert_manager_issuer: "homelab-ca"
+romm_tls_secret_name: "{{ romm_name }}-tls-secret"
+romm_timezone: "America/Sao_Paulo"
+
+# Independent external PostgreSQL configuration (supports cluster 'deploys.RomM.postgresql',
+# 'postgresql.romm', or fallback to attached network gateway; never modifies roles/PostgreSQL/)
+romm_pg_config: >-
+  {{
+    deploys.RomM.postgresql
+    if (deploys is defined and deploys is mapping and deploys.RomM is defined and deploys.RomM.postgresql is defined)
+    else (
+      postgresql.romm
+      if (postgresql is defined and postgresql is mapping and postgresql.romm is defined)
+      else {}
+    )
+  }}
+romm_pg_host: >-
+  {{
+    romm_pg_config.host
+    | default(
+        (network.gateway if (network is defined and network.gateway is defined)
+         else (networks[attached_networks[0]].gateway
+               if (networks is defined and attached_networks is defined and (attached_networks | length > 0) and (attached_networks[0] in networks))
+               else '192.168.122.1')),
+        true
+      )
+  }}
+romm_pg_port: "{{ romm_pg_config.port | default(5432) }}"
+romm_pg_database: "{{ romm_pg_config.database | default('romm') }}"
+romm_pg_user: "{{ romm_pg_config.user | default('romm') }}"
+romm_pg_sslmode: "{{ romm_pg_config.sslmode | default('prefer') }}"
+romm_pg_password: "{{ vault_romm_pg_password | default('') }}"
+
+# Local PostgreSQL automation (only runs when romm_pg_host resolves to this host; leaves PostgreSQL role untouched)
+romm_manage_local_postgres_db: true
+romm_pod_network_cidr: "{{ kubernetes_pod_network_cidr | default('10.244.0.0/16') }}"
+romm_pg_hba_auth_method: "scram-sha-256"
+romm_pg_service_name: "postgresql"
+romm_configure_pg_firewall: true
+
+# JWT signing secret (auto-generated 32-byte hex & preserved in K8s Secret if omitted from vault)
+romm_auth_secret_key: "{{ vault_romm_auth_secret_key | default('') }}"
+
+# Storage: host directory for ROMs/BIOS so files can be dropped directly from desktop (set empty to use a PVC)
+romm_library_host_path: "/home/{{ romm_owner }}/Google Drive/Games"
+# Folder structure layout ('B' = {platform}/roms/{game} & {platform}/bios, 'A' = roms/{platform}/{game} & bios/{platform})
+romm_folder_structure: "B"
+# Optional folder exclusions (e.g. non-platform folders inside library) and custom platform folder->slug mappings
+romm_excluded_platforms: []
+romm_platform_bindings: {}
+romm_library_pvc_size: "50Gi"
+romm_resources_pvc_size: "10Gi"
+romm_assets_pvc_size: "5Gi"
+romm_config_pvc_size: "1Gi"
+romm_redis_pvc_size: "1Gi"
+
+# HomeLab Private Root CA trust (merged with system CAs so both public metadata APIs and Keycloak OIDC work)
+romm_ca_cert_file: "/etc/kubernetes/homelab-root-ca.crt"
+romm_ca_secret_name: "{{ romm_name }}-custom-cacert"
+
+# Automatic Keycloak OIDC SSO integration (gracefully skipped when Keycloak is unavailable)
+romm_oidc_enabled: true
+romm_oidc_keycloak_realm: "homelab"
+romm_oidc_keycloak_admin_user: "admin"
+romm_oidc_keycloak_admin_password: "{{ vault_keycloak_admin_password | default('') }}"
+romm_oidc_client_id: "romm"
+romm_oidc_client_secret: "{{ vault_romm_oidc_client_secret | default('') }}"
+romm_disable_userpass_login: false
+
+# Metadata providers (Hasheous works free without API keys; optional provider keys loaded from vault)
+romm_hasheous_api_enabled: true
+romm_igdb_client_id: "{{ vault_romm_igdb_client_id | default('') }}"
+romm_igdb_client_secret: "{{ vault_romm_igdb_client_secret | default('') }}"
+romm_screenscraper_user: "{{ vault_romm_screenscraper_user | default('') }}"
+romm_screenscraper_password: "{{ vault_romm_screenscraper_password | default('') }}"
+romm_steamgriddb_api_key: "{{ vault_romm_steamgriddb_api_key | default('') }}"
+romm_retroachievements_api_key: "{{ vault_romm_retroachievements_api_key | default('') }}"
+
+# Kubernetes control-plane detection paths (kubeadm master)
+romm_kubeconfig: "/etc/kubernetes/admin.conf"
+romm_apiserver_manifest: "/etc/kubernetes/manifests/kube-apiserver.yaml"
