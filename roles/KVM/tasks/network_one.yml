@@ -1,0 +1,182 @@
+---
+# Reconcile a single libvirt NAT network (_kvm_net_name) from inventory 'networks[_kvm_net_name]'
+
+- name: "Verify inventory 'networks.{{ _kvm_net_name }}' is defined"
+  ansible.builtin.assert:
+    that:
+      - networks is defined
+      - _kvm_net_name in networks
+    fail_msg: "Network '{{ _kvm_net_name }}' listed in 'create_networks' is not defined under 'all.vars.networks' in inventory.yml."
+
+- name: "Load network specification for '{{ _kvm_net_name }}'"
+  ansible.builtin.set_fact:
+    _kvm_net_cfg: "{{ networks[_kvm_net_name] }}"
+
+- name: "Check whether stock libvirt 'default' network collides with '{{ _kvm_net_name }}'"
+  when:
+    - _kvm_net_name != 'default'
+    - "'default' not in (kvm_networks_to_create | default([]))"
+  block:
+    - name: Dump stock libvirt 'default' network XML if present
+      ansible.builtin.command:
+        cmd: virsh net-dumpxml default
+      register: _kvm_stock_default_xml
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Destroy and disable colliding stock libvirt 'default' network
+      ansible.builtin.shell:
+        cmd: |
+          virsh net-destroy default 2>/dev/null || true
+          virsh net-autostart --disable default 2>/dev/null || true
+      when:
+        - _kvm_stock_default_xml.rc == 0
+        - ("address='" ~ _kvm_net_cfg.gateway ~ "'") in _kvm_stock_default_xml.stdout
+      changed_when: true
+
+- name: "Inspect libvirt network '{{ _kvm_net_name }}'"
+  ansible.builtin.command:
+    cmd: "virsh net-info {{ _kvm_net_name }}"
+  register: _kvm_net_info
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: "Dump existing libvirt network XML for '{{ _kvm_net_name }}'"
+  ansible.builtin.command:
+    cmd: "virsh net-dumpxml {{ _kvm_net_name }}"
+  register: _kvm_net_xml
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when: _kvm_net_info.rc == 0
+
+- name: "Parse existing bridge, gateway, and netmask for '{{ _kvm_net_name }}'"
+  ansible.builtin.set_fact:
+    _kvm_cur_bridge: >-
+      {{
+        (_kvm_net_xml.stdout | default('') | regex_search("<bridge[^>]*name='([^']+)'", '\1') | default([''], true) | first)
+      }}
+    _kvm_cur_gateway: >-
+      {{
+        (_kvm_net_xml.stdout | default('') | regex_search("<ip[^>]*address='([^']+)'", '\1') | default([''], true) | first)
+      }}
+    _kvm_cur_netmask: >-
+      {{
+        (_kvm_net_xml.stdout | default('') | regex_search("<ip[^>]*netmask='([^']+)'", '\1') | default([''], true) | first)
+      }}
+
+- name: "Determine whether libvirt network '{{ _kvm_net_name }}' must be (re)defined"
+  ansible.builtin.set_fact:
+    _kvm_redefine_net: >-
+      {{
+        (_kvm_net_info.rc != 0)
+        or (_kvm_cur_bridge != _kvm_net_name)
+        or (_kvm_cur_gateway != _kvm_net_cfg.gateway)
+        or (_kvm_cur_netmask != _kvm_net_cfg.netmask)
+      }}
+
+- name: "Define or update libvirt network '{{ _kvm_net_name }}' from inventory"
+  when: _kvm_redefine_net | bool
+  block:
+    - name: "Render libvirt network XML for '{{ _kvm_net_name }}'"
+      ansible.builtin.template:
+        src: network.xml.j2
+        dest: "/etc/libvirt/homelab-{{ _kvm_net_name }}-network.xml"
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: "Stop active libvirt network '{{ _kvm_net_name }}' before redefining"
+      ansible.builtin.command:
+        cmd: "virsh net-destroy {{ _kvm_net_name }}"
+      when:
+        - _kvm_net_info.rc == 0
+        - _kvm_net_info.stdout is regex('Active:\s+yes')
+      changed_when: true
+
+    - name: "Define libvirt network '{{ _kvm_net_name }}' from rendered XML"
+      ansible.builtin.command:
+        cmd: "virsh net-define /etc/libvirt/homelab-{{ _kvm_net_name }}-network.xml"
+      when: not ansible_check_mode
+      changed_when: true
+
+    - name: "Start newly defined libvirt network '{{ _kvm_net_name }}'"
+      ansible.builtin.command:
+        cmd: "virsh net-start {{ _kvm_net_name }}"
+      when: not ansible_check_mode
+      changed_when: true
+
+    - name: "Enable autostart on libvirt network '{{ _kvm_net_name }}'"
+      ansible.builtin.command:
+        cmd: "virsh net-autostart {{ _kvm_net_name }}"
+      when: not ansible_check_mode
+      changed_when: true
+
+- name: "Ensure existing libvirt network '{{ _kvm_net_name }}' is active and matches DHCP policy"
+  when: not (_kvm_redefine_net | bool)
+  block:
+    - name: "Start libvirt network '{{ _kvm_net_name }}'"
+      ansible.builtin.command:
+        cmd: "virsh net-start {{ _kvm_net_name }}"
+      when:
+        - not ansible_check_mode
+        - "'Active:' in _kvm_net_info.stdout"
+        - _kvm_net_info.stdout is regex('Active:\s+no')
+      changed_when: true
+
+    - name: "Enable autostart on libvirt network '{{ _kvm_net_name }}'"
+      ansible.builtin.command:
+        cmd: "virsh net-autostart {{ _kvm_net_name }}"
+      when:
+        - not ansible_check_mode
+        - "'Autostart:' in _kvm_net_info.stdout"
+        - _kvm_net_info.stdout is regex('Autostart:\s+no')
+      changed_when: true
+
+    - name: "Disable libvirt DHCP on '{{ _kvm_net_name }}' when managed externally"
+      when: not (_kvm_net_cfg.dhcp.libvirt | default(false) | bool)
+      block:
+        - name: "Extract configured DHCP ranges from '{{ _kvm_net_name }}' XML"
+          ansible.builtin.set_fact:
+            _kvm_net_dhcp_ranges: >-
+              {{
+                _kvm_net_xml.stdout
+                | default('')
+                | regex_findall('<range\s+[^>]+/>')
+              }}
+
+        - name: "Remove libvirt DHCP ranges from '{{ _kvm_net_name }}'"
+          ansible.builtin.command:
+            argv:
+              - virsh
+              - net-update
+              - "{{ _kvm_net_name }}"
+              - delete
+              - ip-dhcp-range
+              - "{{ item }}"
+              - --live
+              - --config
+          loop: "{{ _kvm_net_dhcp_ranges }}"
+          when: not ansible_check_mode
+          changed_when: true
+
+    - name: "Ensure libvirt DHCP range matches inventory on '{{ _kvm_net_name }}'"
+      when:
+        - not ansible_check_mode
+        - _kvm_net_cfg.dhcp.libvirt | default(false) | bool
+        - (_kvm_net_cfg.dhcp.pool.start | default('') | length) > 0
+        - (_kvm_net_cfg.dhcp.pool.end | default('') | length) > 0
+        - ("start='" ~ _kvm_net_cfg.dhcp.pool.start ~ "' end='" ~ _kvm_net_cfg.dhcp.pool.end ~ "'") not in (_kvm_net_xml.stdout | default(''))
+      ansible.builtin.command:
+        argv:
+          - virsh
+          - net-update
+          - "{{ _kvm_net_name }}"
+          - add
+          - ip-dhcp-range
+          - "<range start='{{ _kvm_net_cfg.dhcp.pool.start }}' end='{{ _kvm_net_cfg.dhcp.pool.end }}'/>"
+          - --live
+          - --config
+      changed_when: true

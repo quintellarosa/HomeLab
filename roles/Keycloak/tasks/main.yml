@@ -6,20 +6,17 @@
     fail_msg: "Unsupported OS family '{{ ansible_facts['os_family'] }}' for Keycloak role (supported: Debian, RedHat, Suse)."
 
 # ---------------------------------------------------------------------------
-# 1. Verify per-service 'postgresql.keycloak' config and running K8s Master
+# 1. Verify Keycloak PostgreSQL config and running K8s Master
 # ---------------------------------------------------------------------------
-- name: Verify global 'postgresql.keycloak' inventory variable is defined
+- name: Verify Keycloak PostgreSQL connection settings are defined
   ansible.builtin.assert:
     that:
-      - postgresql is defined
-      - postgresql is mapping
-      - postgresql.keycloak is defined
-      - postgresql.keycloak is mapping
       - keycloak_pg_host | default('') | length > 0
       - keycloak_pg_database | default('') | length > 0
       - keycloak_pg_user | default('') | length > 0
     fail_msg: >-
-      Global inventory variable 'postgresql.keycloak' is missing required fields (host, port, database, user).
+      Keycloak PostgreSQL settings are missing required fields (host, port, database, user).
+      Define 'deploys.Keycloak.postgresql' under the cluster in inventory.yml.
 
 - name: Check Kubernetes master files on target host
   ansible.builtin.stat:

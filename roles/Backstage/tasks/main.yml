@@ -6,20 +6,17 @@
     fail_msg: "Unsupported OS family '{{ ansible_facts['os_family'] }}' for Backstage role (supported: Debian, RedHat, Suse)."
 
 # ---------------------------------------------------------------------------
-# 1. Verify per-service 'postgresql.backstage' config and running K8s Master
+# 1. Verify Backstage PostgreSQL config and running K8s Master
 # ---------------------------------------------------------------------------
-- name: Verify global 'postgresql.backstage' inventory variable is defined
+- name: Verify Backstage PostgreSQL connection settings are defined
   ansible.builtin.assert:
     that:
-      - postgresql is defined
-      - postgresql is mapping
-      - postgresql.backstage is defined
-      - postgresql.backstage is mapping
       - backstage_pg_host | default('') | length > 0
       - backstage_pg_database | default('') | length > 0
       - backstage_pg_user | default('') | length > 0
     fail_msg: >-
-      Global inventory variable 'postgresql.backstage' is missing required fields (host, port, database, user).
+      Backstage PostgreSQL settings are missing required fields (host, port, database, user).
+      Define 'deploys.Backstage.postgresql' under the cluster in inventory.yml.
 
 - name: Check Kubernetes master files on target host
   ansible.builtin.stat:

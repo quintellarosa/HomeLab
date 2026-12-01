@@ -1,48 +1,66 @@
 ---
+# Object-like role defaults recursively overridden by inventory 'deploys.RomM' (inventory prevails)
+romm_owner: "{{ target_user | default(lookup('ansible.builtin.env', 'SUDO_USER') or lookup('ansible.builtin.env', 'USER'), true) }}"
+_romm_primary_network: "{{ bind_to_interface | default((attached_networks | default([]) | first) | default((create_networks | default([]) | first) | default('', true), true), true) }}"
+
+romm_deploy_defaults:
+  name: "romm"
+  namespace: "romm"
+  image: "rommapp/romm:5.4.1"
+  hostname: "romm.{{ domain }}"
+  timezone: "America/Sao_Paulo"
+  postgresql:
+    host: "{{ networks[_romm_primary_network].gateway if (networks is defined and (_romm_primary_network in networks)) else '' }}"
+    port: 5432
+    database: "romm"
+    user: "romm"
+    sslmode: "prefer"
+  library:
+    host_path: "/home/{{ romm_owner }}/Google Drive/Games"
+    folder_structure: "B"
+    excluded_platforms: []
+    platform_bindings: {}
+  oidc:
+    enabled: true
+    realm: "homelab"
+    client_id: "romm"
+    disable_userpass_login: false
+  metadata:
+    hasheous_enabled: true
+
+_romm_cfg: >-
+  {{
+    romm_deploy_defaults
+    | combine(
+        (deploys.RomM | default({}))
+        if (deploys is defined and deploys is mapping and deploys.RomM is defined and deploys.RomM is mapping)
+        else {},
+        recursive=True
+      )
+  }}
+
 # RomM (romm.app) retro game library manager & web emulator
-romm_name: "romm"
-romm_namespace: "romm"
-romm_image: "rommapp/romm:5.4.1"
+romm_name: "{{ _romm_cfg.name }}"
+romm_namespace: "{{ _romm_cfg.namespace }}"
+romm_image: "{{ _romm_cfg.image }}"
 romm_manifest_dir: "/etc/kubernetes/romm"
 romm_port: 8080
-romm_owner: "{{ target_user | default(lookup('ansible.builtin.env', 'SUDO_USER') or lookup('ansible.builtin.env', 'USER'), true) }}"
 
-# Domain, Web UI & TLS settings (supports top-level 'domain' or legacy 'network.domain')
-romm_domain: "{{ domain | default((network.domain if (network is defined and network.domain is defined) else 'quintellarosa.home')) }}"
-romm_hostname: "romm.{{ romm_domain }}"
-romm_keycloak_hostname: "keycloak.{{ romm_domain }}"
+# Domain, Web UI & TLS settings (follows global inventory 'domain')
+romm_domain: "{{ domain }}"
+romm_hostname: "{{ _romm_cfg.hostname }}"
+romm_keycloak_hostname: "keycloak.{{ domain }}"
 romm_ingress_class_name: "cilium"
 romm_cert_manager_issuer: "homelab-ca"
 romm_tls_secret_name: "{{ romm_name }}-tls-secret"
-romm_timezone: "America/Sao_Paulo"
+romm_timezone: "{{ _romm_cfg.timezone }}"
 
-# Independent external PostgreSQL configuration (supports cluster 'deploys.RomM.postgresql',
-# 'postgresql.romm', or fallback to attached network gateway; never modifies roles/PostgreSQL/)
-romm_pg_config: >-
-  {{
-    deploys.RomM.postgresql
-    if (deploys is defined and deploys is mapping and deploys.RomM is defined and deploys.RomM.postgresql is defined)
-    else (
-      postgresql.romm
-      if (postgresql is defined and postgresql is mapping and postgresql.romm is defined)
-      else {}
-    )
-  }}
-romm_pg_host: >-
-  {{
-    romm_pg_config.host
-    | default(
-        (network.gateway if (network is defined and network.gateway is defined)
-         else (networks[attached_networks[0]].gateway
-               if (networks is defined and attached_networks is defined and (attached_networks | length > 0) and (attached_networks[0] in networks))
-               else '192.168.122.1')),
-        true
-      )
-  }}
-romm_pg_port: "{{ romm_pg_config.port | default(5432) }}"
-romm_pg_database: "{{ romm_pg_config.database | default('romm') }}"
-romm_pg_user: "{{ romm_pg_config.user | default('romm') }}"
-romm_pg_sslmode: "{{ romm_pg_config.sslmode | default('prefer') }}"
+# Independent external PostgreSQL configuration (derived from inventory 'deploys.RomM.postgresql')
+romm_pg_host: "{{ _romm_cfg.postgresql.host }}"
+romm_pg_port: "{{ _romm_cfg.postgresql.port }}"
+romm_pg_database: "{{ _romm_cfg.postgresql.database }}"
+romm_pg_user: "{{ _romm_cfg.postgresql.user }}"
+romm_pg_sslmode: "{{ _romm_cfg.postgresql.sslmode }}"
 romm_pg_password: "{{ vault_romm_pg_password | default('') }}"
 
 # Local PostgreSQL automation (only runs when romm_pg_host resolves to this host; leaves PostgreSQL role untouched)
@@ -55,13 +73,11 @@ romm_configure_pg_firewall: true
 # JWT signing secret (auto-generated 32-byte hex & preserved in K8s Secret if omitted from vault)
 romm_auth_secret_key: "{{ vault_romm_auth_secret_key | default('') }}"
 
-# Storage: host directory for ROMs/BIOS so files can be dropped directly from desktop (set empty to use a PVC)
-romm_library_host_path: "/home/{{ romm_owner }}/Google Drive/Games"
-# Folder structure layout ('B' = {platform}/roms/{game} & {platform}/bios, 'A' = roms/{platform}/{game} & bios/{platform})
-romm_folder_structure: "B"
-# Optional folder exclusions (e.g. non-platform folders inside library) and custom platform folder->slug mappings
-romm_excluded_platforms: []
-romm_platform_bindings: {}
+# Storage: host directory & folder structure ('B' = {platform}/roms/{game} & {platform}/bios)
+romm_library_host_path: "{{ _romm_cfg.library.host_path }}"
+romm_folder_structure: "{{ _romm_cfg.library.folder_structure }}"
+romm_excluded_platforms: "{{ _romm_cfg.library.excluded_platforms }}"
+romm_platform_bindings: "{{ _romm_cfg.library.platform_bindings }}"
 romm_library_pvc_size: "50Gi"
 romm_resources_pvc_size: "10Gi"
 romm_assets_pvc_size: "5Gi"
@@ -73,16 +89,16 @@ romm_ca_cert_file: "/etc/kubernetes/homelab-root-ca.crt"
 romm_ca_secret_name: "{{ romm_name }}-custom-cacert"
 
 # Automatic Keycloak OIDC SSO integration (gracefully skipped when Keycloak is unavailable)
-romm_oidc_enabled: true
-romm_oidc_keycloak_realm: "homelab"
+romm_oidc_enabled: "{{ _romm_cfg.oidc.enabled }}"
+romm_oidc_keycloak_realm: "{{ _romm_cfg.oidc.realm }}"
 romm_oidc_keycloak_admin_user: "admin"
 romm_oidc_keycloak_admin_password: "{{ vault_keycloak_admin_password | default('') }}"
-romm_oidc_client_id: "romm"
+romm_oidc_client_id: "{{ _romm_cfg.oidc.client_id }}"
 romm_oidc_client_secret: "{{ vault_romm_oidc_client_secret | default('') }}"
-romm_disable_userpass_login: false
+romm_disable_userpass_login: "{{ _romm_cfg.oidc.disable_userpass_login }}"
 
 # Metadata providers (Hasheous works free without API keys; optional provider keys loaded from vault)
-romm_hasheous_api_enabled: true
+romm_hasheous_api_enabled: "{{ _romm_cfg.metadata.hasheous_enabled }}"
 romm_igdb_client_id: "{{ vault_romm_igdb_client_id | default('') }}"
 romm_igdb_client_secret: "{{ vault_romm_igdb_client_secret | default('') }}"
 romm_screenscraper_user: "{{ vault_romm_screenscraper_user | default('') }}"

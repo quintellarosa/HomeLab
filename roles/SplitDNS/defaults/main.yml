@@ -1,10 +1,23 @@
 ---
-# Split-DNS settings derived from global inventory 'network' object
-split_dns_domain: "{{ network.domain }}"
-split_dns_server: "{{ network.dns.primary }}"
-split_dns_interface: "{{ network.name }}"
+# Split-DNS settings derived from global inventory 'domain' and 'networks' (inventory prevails)
+split_dns_domain: "{{ domain }}"
+split_dns_interface: >-
+  {{
+    bind_to_interface
+    | default(
+        (attached_networks | default([]) | first)
+        | default((create_networks | default([]) | first) | default('', true), true),
+        true
+      )
+  }}
+split_dns_server: >-
+  {{
+    networks[split_dns_interface].dns.primary
+    if (networks is defined and (split_dns_interface in networks))
+    else ''
+  }}
 
-# Configure host systemd-resolved per-link split-DNS (~<domain> -> <dns.primary> on <network.name>)
+# Configure host systemd-resolved per-link split-DNS (~<domain> -> <dns.primary> on <split_dns_interface>)
 split_dns_configure_host_resolved: true
 
 # Configure Kubernetes CoreDNS split-DNS forwarder when a K8s Master is running on this host

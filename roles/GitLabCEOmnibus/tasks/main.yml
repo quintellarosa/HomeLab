@@ -6,20 +6,17 @@
     fail_msg: "Unsupported OS family '{{ ansible_facts['os_family'] }}' for GitLabCEOmnibus role (supported: Debian, RedHat, Suse)."
 
 # ---------------------------------------------------------------------------
-# 1. Verify global 'postgresql' config and running Kubernetes Master
+# 1. Verify GitLab PostgreSQL config and running Kubernetes Master
 # ---------------------------------------------------------------------------
-- name: Verify global 'postgresql.gitlab' inventory variable is defined
+- name: Verify GitLab PostgreSQL connection settings are defined
   ansible.builtin.assert:
     that:
-      - postgresql is defined
-      - postgresql is mapping
-      - postgresql.gitlab is defined
-      - postgresql.gitlab is mapping
       - gitlab_pg_host | default('') | length > 0
       - gitlab_pg_database | default('') | length > 0
       - gitlab_pg_user | default('') | length > 0
     fail_msg: >-
-      Global inventory variable 'postgresql.gitlab' is missing required fields (host, port, database, user).
+      GitLab PostgreSQL settings are missing required fields (host, port, database, user).
+      Define 'deploys.GitLab.postgresql' under the cluster in inventory.yml.
 
 - name: Check Kubernetes master files on target host
   ansible.builtin.stat:

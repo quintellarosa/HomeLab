@@ -10,15 +10,32 @@ metallb_config_file: "/etc/kubernetes/metallb-config.yaml"
 metallb_kubeconfig: "/etc/kubernetes/admin.conf"
 metallb_apiserver_manifest: "/etc/kubernetes/manifests/kube-apiserver.yaml"
 
+# Libvirt virtual NIC awareness (inventory 'bind_to_interface' / 'attached_networks' prevail)
+metallb_bind_libvirt_nic: true
+metallb_libvirt_network_name: >-
+  {{
+    bind_to_interface
+    | default(
+        (attached_networks | default([]) | first)
+        | default((create_networks | default([]) | first) | default('default', true), true),
+        true
+      )
+  }}
+
 # L2 IPAddressPool & L2Advertisement settings
 metallb_pool_name: "homelab-pool"
 metallb_l2_name: "homelab-l2"
-# Derived from global inventory 'network.ranges.metallb' when defined;
+# Derived from global inventory 'networks.<net>.dhcp.load_balancers' (inventory prevails);
 # falls back to auto-deriving <subnet-prefix>.<start>-<subnet-prefix>.<end> if empty.
 metallb_address_pool: >-
   {{
-    (network.ranges.metallb.start ~ '-' ~ network.ranges.metallb.end)
-    if (network is defined and network.ranges is defined and network.ranges.metallb is defined)
+    (networks[metallb_libvirt_network_name].dhcp.load_balancers.start ~ '-' ~ networks[metallb_libvirt_network_name].dhcp.load_balancers.end)
+    if (
+      networks is defined
+      and (metallb_libvirt_network_name in networks)
+      and (networks[metallb_libvirt_network_name].dhcp is defined)
+      and (networks[metallb_libvirt_network_name].dhcp.load_balancers is defined)
+    )
     else ''
   }}
 metallb_pool_start_octet: 240
@@ -26,10 +43,6 @@ metallb_pool_end_octet: 250
 
 # Enable kube-proxy strictARP (required by MetalLB L2 mode when kube-proxy is in IPVS mode)
 metallb_configure_strict_arp: true
-
-# Libvirt default virtual NIC awareness (bridge is discovered dynamically via virsh)
-metallb_bind_libvirt_nic: true
-metallb_libvirt_network_name: "default"
 
 # Firewall rules for MetalLB speaker memberlist gossip (UFW on Debian, firewalld on RedHat/SUSE)
 metallb_configure_firewall: true
