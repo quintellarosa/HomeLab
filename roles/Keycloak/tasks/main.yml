@@ -416,8 +416,22 @@
             if ca_file and os.path.exists(ca_file):
                 ctx.load_verify_locations(cafile=ca_file)
 
-            def req(method, path, data=None, token=None, form=False):
-                url = f"{kc_url}{path}"
+            kc_api_candidates = [kc_url]
+            try:
+                svc_ip = subprocess.check_output(
+                    ["kubectl", "--kubeconfig", kubeconfig, "-n", ns, "get", "svc", "-o", "jsonpath={.items[0].spec.clusterIP}"],
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                ).strip()
+                if svc_ip and svc_ip != "None":
+                    kc_api_candidates.append(f"http://{svc_ip}")
+            except Exception:
+                pass
+
+            kc_api_url = kc_url
+
+            def req(method, path, data=None, token=None, form=False, base_url=None):
+                url = f"{base_url or kc_api_url}{path}"
                 headers = {}
                 body = None
                 if token:
@@ -438,32 +452,37 @@
                     raw = e.read().decode() if e.fp else ""
                     return e.code, raw
 
-            # Wait up to 90s for HTTPS ingress + token endpoint to come up
+            # Wait up to 90s for HTTPS ingress (or ClusterIP fallback when internal DNS is offline)
             token = None
             last_err = ""
             for _ in range(30):
-                try:
-                    status, payload = req(
-                        "POST",
-                        "/realms/master/protocol/openid-connect/token",
-                        data={
-                            "grant_type": "password",
-                            "client_id": "admin-cli",
-                            "username": admin_user,
-                            "password": admin_pass,
-                        },
-                        form=True,
-                    )
-                    if status == 200 and isinstance(payload, dict) and payload.get("access_token"):
-                        token = payload["access_token"]
-                        break
-                    last_err = f"HTTP {status}: {payload}"
-                except Exception as exc:
-                    last_err = str(exc)
+                for candidate in kc_api_candidates:
+                    try:
+                        status, payload = req(
+                            "POST",
+                            "/realms/master/protocol/openid-connect/token",
+                            data={
+                                "grant_type": "password",
+                                "client_id": "admin-cli",
+                                "username": admin_user,
+                                "password": admin_pass,
+                            },
+                            form=True,
+                            base_url=candidate,
+                        )
+                        if status == 200 and isinstance(payload, dict) and payload.get("access_token"):
+                            token = payload["access_token"]
+                            kc_api_url = candidate
+                            break
+                        last_err = f"{candidate} -> HTTP {status}: {payload}"
+                    except Exception as exc:
+                        last_err = f"{candidate} -> {exc}"
+                if token:
+                    break
                 time.sleep(3)
 
             if not token:
-                raise SystemExit(f"Could not obtain Keycloak admin token from {kc_url}: {last_err}")
+                raise SystemExit(f"Could not obtain Keycloak admin token from {kc_api_candidates}: {last_err}")
 
             changed = False
 
@@ -673,7 +692,13 @@
           - "{{ keycloak_backstage_client_secret }}"
           - "{{ keycloak_backstage_oidc_secret_name }}"
       register: _keycloak_realm_configure
-      changed_when: "'STATUS=CHANGED' in _keycloak_realm_configure.stdout"
+      failed_when: false
+      changed_when: _keycloak_realm_configure.rc == 0 and ('STATUS=CHANGED' in (_keycloak_realm_configure.stdout | default('')))
+
+    - name: Fail with safe error message if Keycloak realm configuration failed
+      ansible.builtin.fail:
+        msg: "{{ (_keycloak_realm_configure.stderr | default('') | trim) or (_keycloak_realm_configure.stdout | default('Keycloak realm configuration failed') | trim) }}"
+      when: _keycloak_realm_configure.rc != 0
 
     - name: Notice when Active Directory LDAP bind password is not set in vault
       ansible.builtin.debug:

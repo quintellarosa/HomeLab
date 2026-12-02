@@ -23,8 +23,9 @@
     - GoogleAntigravityIDE
     - Thunderbird
     - InSync
+    - OpenLogi
     - KVM
-    #- KVMs
+    #- CreateKernel-basedVirtualMachine
 
     - Docker
     - PostgreSQL

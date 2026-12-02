@@ -1,0 +1,324 @@
+---
+- name: Ensure OS family is supported by OpenLogi role
+  ansible.builtin.assert:
+    that:
+      - ansible_facts['os_family'] in ['Debian', 'RedHat', 'Suse']
+    fail_msg: "Unsupported OS family '{{ ansible_facts['os_family'] }}' for OpenLogi role (supported: Debian, RedHat, Suse)."
+
+- name: Determine OpenLogi package architecture
+  ansible.builtin.set_fact:
+    _openlogi_arch: >-
+      {{
+        {
+          'x86_64': 'amd64',
+          'amd64': 'amd64',
+          'aarch64': 'arm64',
+          'arm64': 'arm64',
+        }[ansible_facts['architecture']] | default('')
+      }}
+    _openlogi_pkg_ext: "{{ 'deb' if ansible_facts['os_family'] == 'Debian' else 'rpm' }}"
+
+- name: Ensure host architecture is supported by OpenLogi
+  ansible.builtin.assert:
+    that:
+      - _openlogi_arch in ['amd64', 'arm64']
+    fail_msg: "Unsupported architecture '{{ ansible_facts['architecture'] }}' for OpenLogi (supported: x86_64/amd64, aarch64/arm64)."
+
+- name: Ensure ca-certificates is installed for GitHub release downloads
+  ansible.builtin.package:
+    name: ca-certificates
+    state: present
+
+# ---------------------------------------------------------------------------
+# 1. Resolve target OpenLogi release version (latest or pinned)
+# ---------------------------------------------------------------------------
+- name: Query latest OpenLogi release tag from GitHub
+  ansible.builtin.uri:
+    url: "https://api.github.com/repos/{{ openlogi_repo }}/releases/latest"
+    return_content: true
+    headers:
+      Accept: "application/vnd.github+json"
+    status_code: 200
+  register: _openlogi_latest_release
+  check_mode: false
+  when: (openlogi_version | default('latest') | string | lower) == 'latest'
+
+- name: Compute target OpenLogi release tag and package metadata
+  ansible.builtin.set_fact:
+    _openlogi_release_tag: >-
+      {{
+        (_openlogi_latest_release.json.tag_name | trim)
+        if ((openlogi_version | default('latest') | string | lower) == 'latest')
+        else (
+          openlogi_version
+          if (openlogi_version | string).startswith('v')
+          else ('v' ~ openlogi_version)
+        )
+      }}
+
+- name: Derive OpenLogi target version and release asset filename
+  ansible.builtin.set_fact:
+    _openlogi_target_version: "{{ _openlogi_release_tag | regex_replace('^v', '') }}"
+    _openlogi_package_filename: "openlogi-{{ _openlogi_release_tag }}-linux-{{ _openlogi_arch }}.{{ _openlogi_pkg_ext }}"
+    _openlogi_release_base_url: "https://github.com/{{ openlogi_repo }}/releases/download/{{ _openlogi_release_tag }}"
+
+# ---------------------------------------------------------------------------
+# 2. Check currently installed OpenLogi package version (idempotent)
+# ---------------------------------------------------------------------------
+- name: Check installed OpenLogi package version (Debian)
+  ansible.builtin.command:
+    argv:
+      - dpkg-query
+      - -W
+      - "-f=${Status}\t${Version}\n"
+      - openlogi
+  register: _openlogi_dpkg_query
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when: ansible_facts['os_family'] == 'Debian'
+
+- name: Check installed OpenLogi package version (RedHat / SUSE)
+  ansible.builtin.command:
+    argv:
+      - rpm
+      - -q
+      - --qf
+      - "%{VERSION}\n"
+      - openlogi
+  register: _openlogi_rpm_query
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when: ansible_facts['os_family'] in ['RedHat', 'Suse']
+
+- name: Parse currently installed OpenLogi version
+  ansible.builtin.set_fact:
+    _openlogi_installed_version: >-
+      {{
+        (
+          (_openlogi_dpkg_query.stdout | trim).split('\t')[1]
+          | regex_replace('-[0-9]+$', '')
+        )
+        if (
+          ansible_facts['os_family'] == 'Debian'
+          and (_openlogi_dpkg_query.rc | default(1) == 0)
+          and ('install ok installed' in (_openlogi_dpkg_query.stdout | default('')))
+          and ('\t' in (_openlogi_dpkg_query.stdout | default('')))
+        )
+        else (
+          (_openlogi_rpm_query.stdout | trim)
+          if (
+            ansible_facts['os_family'] in ['RedHat', 'Suse']
+            and (_openlogi_rpm_query.rc | default(1) == 0)
+          )
+          else ''
+        )
+      }}
+
+- name: Determine whether OpenLogi needs to be installed or upgraded
+  ansible.builtin.set_fact:
+    _openlogi_needs_install: "{{ _openlogi_installed_version != _openlogi_target_version }}"
+
+# ---------------------------------------------------------------------------
+# 3. Download verified release package and install via native package manager
+# ---------------------------------------------------------------------------
+- name: Download and install OpenLogi {{ _openlogi_release_tag }}
+  when: _openlogi_needs_install | bool
+  block:
+    - name: Fetch OpenLogi {{ _openlogi_release_tag }} SHA256SUMS manifest
+      ansible.builtin.uri:
+        url: "{{ _openlogi_release_base_url }}/SHA256SUMS"
+        return_content: true
+        status_code: 200
+      register: _openlogi_sha256sums
+      check_mode: false
+
+    - name: Extract SHA-256 checksum for {{ _openlogi_package_filename }}
+      ansible.builtin.set_fact:
+        _openlogi_sha256: >-
+          {{
+            (
+              _openlogi_sha256sums.content
+              | regex_search('(?m)^([0-9A-Fa-f]{64})\s+\*?' ~ (_openlogi_package_filename | regex_escape) ~ '\s*$', '\1')
+              | default([], true)
+              | first
+            )
+            | default('', true)
+            | lower
+          }}
+
+    - name: Verify SHA-256 checksum was found for {{ _openlogi_package_filename }}
+      ansible.builtin.assert:
+        that:
+          - _openlogi_sha256 is regex('^[0-9a-f]{64}$')
+        fail_msg: >-
+          Could not find a valid SHA-256 checksum for '{{ _openlogi_package_filename }}'
+          in {{ _openlogi_release_base_url }}/SHA256SUMS.
+
+    - name: Create temporary directory for OpenLogi package download
+      ansible.builtin.tempfile:
+        state: directory
+        prefix: openlogi-
+      register: _openlogi_tmp
+
+    - name: Ensure temporary directory is readable by package manager sandbox user (_apt)
+      ansible.builtin.file:
+        path: "{{ _openlogi_tmp.path }}"
+        state: directory
+        mode: "0755"
+      when: _openlogi_tmp.path is defined
+
+    - name: Download OpenLogi package with SHA-256 verification
+      ansible.builtin.get_url:
+        url: "{{ _openlogi_release_base_url }}/{{ _openlogi_package_filename }}"
+        dest: "{{ _openlogi_tmp.path }}/{{ _openlogi_package_filename }}"
+        checksum: "sha256:{{ _openlogi_sha256 }}"
+        mode: "0644"
+        timeout: 180
+      when: _openlogi_tmp.path is defined
+
+    - name: Install OpenLogi .deb package (Debian)
+      ansible.builtin.apt:
+        deb: "{{ _openlogi_tmp.path }}/{{ _openlogi_package_filename }}"
+        update_cache: true
+        cache_valid_time: 3600
+      when:
+        - ansible_facts['os_family'] == 'Debian'
+        - not ansible_check_mode
+      register: _openlogi_apt_install
+
+    - name: Install OpenLogi .rpm package (RedHat)
+      ansible.builtin.dnf:
+        name: "{{ _openlogi_tmp.path }}/{{ _openlogi_package_filename }}"
+        state: present
+        disable_gpg_check: true
+      when:
+        - ansible_facts['os_family'] == 'RedHat'
+        - not ansible_check_mode
+      register: _openlogi_dnf_install
+
+    - name: Install OpenLogi .rpm package (SUSE)
+      ansible.builtin.command:
+        argv:
+          - zypper
+          - --non-interactive
+          - install
+          - --allow-unsigned-rpm
+          - "{{ _openlogi_tmp.path }}/{{ _openlogi_package_filename }}"
+      when:
+        - ansible_facts['os_family'] == 'Suse'
+        - not ansible_check_mode
+      register: _openlogi_zypper_install
+      changed_when: true
+
+    - name: Reload and trigger udev rules for Logitech HID++ devices
+      ansible.builtin.shell:
+        cmd: |
+          if command -v udevadm >/dev/null 2>&1; then
+            udevadm control --reload-rules
+            udevadm trigger --subsystem-match=hidraw
+            udevadm trigger --subsystem-match=input
+            udevadm trigger --subsystem-match=misc --attr-match=name=uinput 2>/dev/null || true
+            udevadm settle 2>/dev/null || true
+          fi
+      when: not ansible_check_mode
+      changed_when: false
+  always:
+    - name: Clean up temporary OpenLogi download directory
+      ansible.builtin.file:
+        path: "{{ _openlogi_tmp.path }}"
+        state: absent
+      when:
+        - _openlogi_tmp is defined
+        - _openlogi_tmp.path is defined
+
+# ---------------------------------------------------------------------------
+# 4. Enable and start systemd user agent (openlogi-agent.service)
+# ---------------------------------------------------------------------------
+- name: Configure openlogi-agent systemd user service
+  when: openlogi_enable_agent | bool
+  block:
+    - name: Check whether openlogi-agent.service unit file is installed
+      ansible.builtin.stat:
+        path: /usr/lib/systemd/user/openlogi-agent.service
+      register: _openlogi_unit_stat
+
+    - name: Check if openlogi-agent.service is globally enabled for desktop users
+      ansible.builtin.command:
+        cmd: systemctl --global is-enabled openlogi-agent.service
+      register: _openlogi_global_enabled
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      when: _openlogi_unit_stat.stat.exists
+
+    - name: Enable openlogi-agent.service globally for desktop user sessions
+      ansible.builtin.command:
+        cmd: systemctl --global enable openlogi-agent.service
+      when:
+        - _openlogi_unit_stat.stat.exists
+        - _openlogi_global_enabled.rc | default(1) != 0
+        - not ansible_check_mode
+      changed_when: true
+
+    - name: Resolve target desktop user UID for active systemd user session
+      ansible.builtin.command:
+        argv:
+          - id
+          - -u
+          - "{{ openlogi_user }}"
+      register: _openlogi_user_uid
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      when:
+        - _openlogi_unit_stat.stat.exists
+        - (openlogi_user | default('') | length) > 0
+        - openlogi_user != 'root'
+
+    - name: Check if target desktop user has an active systemd user bus
+      ansible.builtin.stat:
+        path: "/run/user/{{ _openlogi_user_uid.stdout | trim }}/bus"
+      register: _openlogi_user_bus
+      when:
+        - _openlogi_unit_stat.stat.exists
+        - _openlogi_user_uid.rc | default(1) == 0
+
+    - name: Start or restart openlogi-agent.service in active desktop user session
+      when:
+        - _openlogi_unit_stat.stat.exists
+        - _openlogi_user_bus.stat.exists | default(false)
+        - not ansible_check_mode
+      become: true
+      become_user: "{{ openlogi_user }}"
+      environment:
+        XDG_RUNTIME_DIR: "/run/user/{{ _openlogi_user_uid.stdout | trim }}"
+        DBUS_SESSION_BUS_ADDRESS: "unix:path=/run/user/{{ _openlogi_user_uid.stdout | trim }}/bus"
+      block:
+        - name: Reload user systemd daemon for {{ openlogi_user }}
+          ansible.builtin.command:
+            cmd: systemctl --user daemon-reload
+          changed_when: false
+
+        - name: Check if openlogi-agent.service is active for {{ openlogi_user }}
+          ansible.builtin.command:
+            cmd: systemctl --user is-active openlogi-agent.service
+          register: _openlogi_user_active
+          changed_when: false
+          failed_when: false
+
+        - name: Start or restart openlogi-agent.service for {{ openlogi_user }}
+          ansible.builtin.command:
+            cmd: >-
+              systemctl --user {{ 'restart' if (_openlogi_needs_install | bool and _openlogi_user_active.rc == 0) else 'start' }}
+              openlogi-agent.service
+          when: (_openlogi_user_active.rc != 0) or (_openlogi_needs_install | bool)
+          changed_when: true
+
+- name: Report OpenLogi installation summary
+  ansible.builtin.debug:
+    msg: >-
+      OpenLogi {{ _openlogi_release_tag }} ({{ _openlogi_arch }}) is installed.
+      Launch the GUI with 'openlogi-desktop' or configure via CLI with 'openlogi'.
+  when: _openlogi_needs_install | bool

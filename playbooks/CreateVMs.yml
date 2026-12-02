@@ -1,0 +1,22 @@
+---
+# Provision KVM/libvirt virtual machines declared in the 'VirtualMachines' inventory group
+#
+# Create all VMs assigned to this hypervisor:
+#   ansible-playbook playbooks/CreateVMs.yml -K
+#
+# Create a single VM (or a list of specific VMs):
+#   ansible-playbook playbooks/CreateVMs.yml -K -e "kvm_vm_only=LclLnxLabIPAM01"
+#   ansible-playbook playbooks/CreateVMs.yml -K -e '{"kvm_vm_only": ["LclLnxLabIPAM01", "LclLnxLabPSQL01"]}'
+#
+# Define without starting immediately:
+#   ansible-playbook playbooks/CreateVMs.yml -K -e "kvm_vm_start=false"
+#
+# Force recreate an existing VM (virtual disks are preserved unless kvm_vm_delete_disks_on_recreate=true):
+#   ansible-playbook playbooks/CreateVMs.yml -K -e "kvm_vm_only=LclLnxLabIPAM01" -e "kvm_vm_force_recreate=true"
+- name: Create KVM virtual machines from inventory
+  hosts: LibvirtHypervisors
+  become: true
+  gather_facts: true
+
+  roles:
+    - CreateKernel-basedVirtualMachine

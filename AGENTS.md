@@ -49,7 +49,7 @@ This repository automates a personal HomeLab workstation (**Dell Precision 7550*
   ```bash
   ansible-playbook playbooks/DellPrecision7550.yml -K --ask-vault-pass
   ```
-  Runs `NetworkValidation`, desktop roles (`Bluetooth`, `EssentialTools`, `UbuntuGnomeCustomization`, `GoogleChrome`, `GoogleAntigravityIDE`, `Thunderbird`, `InSync`), `KVM` (creates bridges/networks listed in `create_networks`), `Docker`, `PostgreSQL`, K8s core (`K8sMasterInstall`, `K8sCNICilium`, `K8sMetalLB`, `K8sCertManager`, `K8sStorageClass`, `SplitDNS`), and `K8sDeploys` (dynamically invokes all workloads declared under `Precision7550.vars.deploys`).
+  Runs `NetworkValidation`, desktop roles (`Bluetooth`, `EssentialTools`, `UbuntuGnomeCustomization`, `GoogleChrome`, `GoogleAntigravityIDE`, `Thunderbird`, `InSync`, `OpenLogi`), `KVM` (creates bridges/networks listed in `create_networks`), `Docker`, `PostgreSQL`, K8s core (`K8sMasterInstall`, `K8sCNICilium`, `K8sMetalLB`, `K8sCertManager`, `K8sStorageClass`, `SplitDNS`), and `K8sDeploys` (dynamically invokes all workloads declared under `Precision7550.vars.deploys`).
 - `playbooks/LclWinLabDmnCtl.yml` (`hosts: localhost` for `NetworkValidation`, then `hosts: WindowsDomainServices` for `WinSvrAD`, `WinSvrDNS`, `WinSvrDHCP`) — run with:
   ```bash
   ansible-playbook playbooks/LclWinLabDmnCtl.yml --ask-vault-pass
@@ -57,6 +57,10 @@ This repository automates a personal HomeLab workstation (**Dell Precision 7550*
 - `playbooks/BuildISOs.yml` (`hosts: LibvirtHypervisors`, `become: true`) — runs `UnattendedOSInstallation` to bake unattended Windows, RHEL/Alma/Rocky/Fedora Kickstart, and Ubuntu Autoinstall ISOs in series:
   ```bash
   ansible-playbook playbooks/BuildISOs.yml -K --ask-vault-pass
+  ```
+- `playbooks/CreateVMs.yml` (`hosts: LibvirtHypervisors`, `become: true`) — runs `CreateKernel-basedVirtualMachine` to provision all VMs in `VirtualMachines` assigned to the hypervisor (or a specific VM via `-e kvm_vm_only=<VM>`):
+  ```bash
+  ansible-playbook playbooks/CreateVMs.yml -K
   ```
 
 ---
@@ -79,7 +83,7 @@ This repository automates a personal HomeLab workstation (**Dell Precision 7550*
   - **GitLab CE 19.6**: Copy CA via `FileUtils.cp` (`EROFS`), `max_locks_per_transaction = 512`, `monitoring_whitelist`, `organization_id` on `Doorkeeper::Application`.
   - **Backstage / RHDH 1.9**: `emptyDir` at `/opt/app-root/src/dynamic-plugins-root`, `ensureExists: false` + `ensureSchemaExists: true`, `dangerouslyAllowSignInWithoutUserInCatalog: true` inside each resolver.
   - **Argo CD v3.x**: `kubectl apply --server-side --force-conflicts`.
-  - **RomM 5.4.1**: `ROMM_DB_DRIVER=postgresql`, Folder Structure B requires explicit `filesystem.structure` in `/romm/config/config.yml`, merge system + HomeLab CA into one bundle for `SSL_CERT_FILE` & `REQUESTS_CA_BUNDLE`.
+  - **RomM 5.4.1**: `ROMM_DB_DRIVER=postgresql`, set `enableServiceLinks: false` + explicit `ROMM_PORT: "8080"` (K8s Service named `romm` otherwise injects `ROMM_PORT=tcp://<ip>:80` and breaks nginx), Folder Structure B requires explicit `filesystem.structure` in `/romm/config/config.yml`, merge system + HomeLab CA into one bundle mounted over `/etc/ssl/certs/ca-certificates.crt` with `REQUESTS_CA_BUNDLE` & `CURL_CA_BUNDLE` (never set `SSL_CERT_FILE` — RomM's `/docker-entrypoint.sh` reads any `*_FILE` env var into an env var and triggers `Argument list too long`).
   - **Windows Server DNS (`ansible.windows` 3.3.0)**: Use native `DnsServer` PowerShell cmdlets instead of buggy `win_dns_zone`.
 
 ---

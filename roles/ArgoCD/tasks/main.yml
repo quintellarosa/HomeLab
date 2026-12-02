@@ -253,7 +253,21 @@
                 if ca_file and os.path.exists(ca_file):
                     ctx.load_verify_locations(cafile=ca_file)
 
-                def kc_req(method, path, data=None, token=None, form=False):
+                kc_api_candidates = [kc_url]
+                try:
+                    kc_svc_ip = subprocess.check_output(
+                        ["kubectl", "--kubeconfig", kubeconfig, "-n", "keycloak", "get", "svc", "-o", "jsonpath={.items[0].spec.clusterIP}"],
+                        stderr=subprocess.DEVNULL,
+                        text=True,
+                    ).strip()
+                    if kc_svc_ip and kc_svc_ip != "None":
+                        kc_api_candidates.append(f"http://{kc_svc_ip}")
+                except Exception:
+                    pass
+
+                kc_api_url = kc_url
+
+                def kc_req(method, path, data=None, token=None, form=False, base_url=None):
                     headers = {}
                     body = None
                     if token:
@@ -265,7 +279,7 @@
                         else:
                             body = json.dumps(data).encode()
                             headers["Content-Type"] = "application/json"
-                    req = urllib.request.Request(f"{kc_url}{path}", data=body, headers=headers, method=method)
+                    req = urllib.request.Request(f"{base_url or kc_api_url}{path}", data=body, headers=headers, method=method)
                     try:
                         with urllib.request.urlopen(req, context=ctx, timeout=15) as resp:
                             raw = resp.read().decode()
@@ -276,17 +290,23 @@
                     except Exception:
                         return 0, None
 
-                st, tok = kc_req(
-                    "POST",
-                    "/realms/master/protocol/openid-connect/token",
-                    data={
-                        "grant_type": "password",
-                        "client_id": "admin-cli",
-                        "username": kc_admin_user,
-                        "password": kc_admin_pass,
-                    },
-                    form=True,
-                )
+                st, tok = 0, None
+                for candidate in kc_api_candidates:
+                    st, tok = kc_req(
+                        "POST",
+                        "/realms/master/protocol/openid-connect/token",
+                        data={
+                            "grant_type": "password",
+                            "client_id": "admin-cli",
+                            "username": kc_admin_user,
+                            "password": kc_admin_pass,
+                        },
+                        form=True,
+                        base_url=candidate,
+                    )
+                    if st == 200 and isinstance(tok, dict) and tok.get("access_token"):
+                        kc_api_url = candidate
+                        break
                 if st == 200 and isinstance(tok, dict) and tok.get("access_token"):
                     token = tok["access_token"]
                     st_r, _ = kc_req("GET", f"/admin/realms/{kc_realm}", token=token)

@@ -8,9 +8,36 @@
       - _kvm_net_name in networks
     fail_msg: "Network '{{ _kvm_net_name }}' listed in 'create_networks' is not defined under 'all.vars.networks' in inventory.yml."
 
-- name: "Load network specification for '{{ _kvm_net_name }}'"
+- name: "Load network specification and optional host NIC MAC for '{{ _kvm_net_name }}'"
   ansible.builtin.set_fact:
     _kvm_net_cfg: "{{ networks[_kvm_net_name] }}"
+    _kvm_net_mac: >-
+      {{
+        (
+          (nics | default({}) | dict2items)
+          | selectattr('value', 'mapping')
+          | selectattr('value.source', 'defined')
+          | selectattr('value.source', 'equalto', _kvm_net_name)
+          | selectattr('value.mac_address', 'defined')
+          | map(attribute='value.mac_address')
+          | select('string')
+          | map('trim')
+          | reject('equalto', '')
+          | list
+          | first
+        )
+        | default('', true)
+        | lower
+      }}
+
+- name: "Validate configured MAC address for '{{ _kvm_net_name }}' when specified in nics"
+  ansible.builtin.assert:
+    that:
+      - _kvm_net_mac is regex('^[0-9a-f][02468ace](:[0-9a-f]{2}){5}$')
+    fail_msg: >-
+      Invalid unicast MAC address '{{ _kvm_net_mac }}' configured in inventory 'nics' for network '{{ _kvm_net_name }}'.
+      Expected colon-separated lowercase/uppercase hex with an even first octet (e.g. '56:54:00:00:01:01').
+  when: (_kvm_net_mac | length) > 0
 
 - name: "Check whether stock libvirt 'default' network collides with '{{ _kvm_net_name }}'"
   when:
@@ -52,11 +79,19 @@
   check_mode: false
   when: _kvm_net_info.rc == 0
 
-- name: "Parse existing bridge, gateway, and netmask for '{{ _kvm_net_name }}'"
+- name: "Parse existing UUID, bridge, MAC, gateway, and netmask for '{{ _kvm_net_name }}'"
   ansible.builtin.set_fact:
+    _kvm_cur_uuid: >-
+      {{
+        (_kvm_net_xml.stdout | default('') | regex_search('<uuid>([^<]+)</uuid>', '\1') | default([''], true) | first)
+      }}
     _kvm_cur_bridge: >-
       {{
         (_kvm_net_xml.stdout | default('') | regex_search("<bridge[^>]*name='([^']+)'", '\1') | default([''], true) | first)
+      }}
+    _kvm_cur_mac: >-
+      {{
+        (_kvm_net_xml.stdout | default('') | regex_search("<mac[^>]*address='([^']+)'", '\1') | default([''], true) | first | lower)
       }}
     _kvm_cur_gateway: >-
       {{
@@ -75,6 +110,7 @@
         or (_kvm_cur_bridge != _kvm_net_name)
         or (_kvm_cur_gateway != _kvm_net_cfg.gateway)
         or (_kvm_cur_netmask != _kvm_net_cfg.netmask)
+        or ((_kvm_net_mac | length > 0) and (_kvm_cur_mac != _kvm_net_mac))
       }}
 
 - name: "Define or update libvirt network '{{ _kvm_net_name }}' from inventory"

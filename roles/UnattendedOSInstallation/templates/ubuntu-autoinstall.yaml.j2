@@ -27,4 +27,6 @@ autoinstall:
       curtin in-target -- sh -c 'printf "%s ALL=(ALL) NOPASSWD:ALL\n" "{{ unattended_iso_linux_user }}" > /etc/sudoers.d/90-{{ unattended_iso_linux_user }} && chmod 0440 /etc/sudoers.d/90-{{ unattended_iso_linux_user }}'
     - >-
       curtin in-target -- sh -c 'systemctl enable ssh && (apt-get update && apt-get install -y qemu-guest-agent && systemctl enable qemu-guest-agent || true)'
+    - >-
+      sh -c 'CFG_DEV="$(blkid -L HOMELABCFG 2>/dev/null || true)"; if [ -n "$CFG_DEV" ]; then mkdir -p /target/mnt/homelabcfg && mount -o ro "$CFG_DEV" /target/mnt/homelabcfg && ( [ -f /target/mnt/homelabcfg/apply-network.sh ] && curtin in-target -- /bin/sh /mnt/homelabcfg/apply-network.sh || true ) && umount /target/mnt/homelabcfg && rmdir /target/mnt/homelabcfg; fi'
   shutdown: reboot

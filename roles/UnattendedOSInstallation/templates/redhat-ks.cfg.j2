@@ -40,4 +40,17 @@ cat <<'EOF' > /etc/sudoers.d/90-{{ unattended_iso_linux_user }}
 {{ unattended_iso_linux_user }} ALL=(ALL) NOPASSWD: ALL
 EOF
 chmod 0440 /etc/sudoers.d/90-{{ unattended_iso_linux_user }}
+
+# Apply per-VM static IP / DHCP and hostname from attached HOMELABCFG seed ISO if present
+CFG_DEV="$(blkid -L HOMELABCFG 2>/dev/null || true)"
+if [ -n "$CFG_DEV" ]; then
+  mkdir -p /mnt/homelabcfg
+  if mount -o ro "$CFG_DEV" /mnt/homelabcfg 2>/dev/null; then
+    if [ -f /mnt/homelabcfg/apply-network.sh ]; then
+      /bin/sh /mnt/homelabcfg/apply-network.sh
+    fi
+    umount /mnt/homelabcfg || true
+  fi
+  rmdir /mnt/homelabcfg 2>/dev/null || true
+fi
 %end
