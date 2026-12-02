@@ -3,7 +3,7 @@
 # Reads the target cluster's 'deploys' mapping from inventory.yml and invokes each
 # declared application role in dependency-safe order (inventory prevails).
 
-- name: Skip K8sDeploys when no 'deploys' dictionary is defined for this cluster
+- name: Skip Deploys when no 'deploys' dictionary is defined for this cluster
   ansible.builtin.debug:
     msg: "No 'deploys' dictionary defined in inventory for {{ inventory_hostname }}; skipping cluster app deployments."
   when: deploys is not defined or deploys is not mapping or (deploys | length) == 0

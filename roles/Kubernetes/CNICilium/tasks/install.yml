@@ -1,9 +1,9 @@
 ---
-- name: Ensure OS family is supported by K8sCNICilium role
+- name: Ensure OS family is supported by CNICilium role
   ansible.builtin.assert:
     that:
       - ansible_facts['os_family'] in ['Debian', 'RedHat', 'Suse']
-    fail_msg: "Unsupported OS family '{{ ansible_facts['os_family'] }}' for K8sCNICilium role (supported: Debian, RedHat, Suse)."
+    fail_msg: "Unsupported OS family '{{ ansible_facts['os_family'] }}' for CNICilium role (supported: Debian, RedHat, Suse)."
 
 # ---------------------------------------------------------------------------
 # 1. Install Cilium CLI binary (Debian, RedHat, SUSE — amd64 / arm64)
@@ -289,7 +289,7 @@
       - _cilium_kubeconfig_stat.stat.exists
     fail_msg: >-
       Kubernetes kubeconfig '{{ cilium_kubeconfig }}' was not found.
-      Run the K8sMasterInstall role (or initialize the cluster with kubeadm) before running the K8sCNICilium role.
+      Run the Master role (or initialize the cluster with kubeadm) before running the CNICilium role.
   when: not ansible_check_mode
 
 - name: Ensure parent directory for Cilium values file exists

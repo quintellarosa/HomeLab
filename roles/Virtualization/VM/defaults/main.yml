@@ -1,5 +1,5 @@
 ---
-# CreateKernel-basedVirtualMachine — provision KVM/libvirt VMs from inventory 'VirtualMachines' group
+# VM — provision KVM/libvirt VMs from inventory 'VirtualMachines' group
 kvm_vm_owner: "{{ target_user | default(lookup('ansible.builtin.env', 'SUDO_USER') or lookup('ansible.builtin.env', 'USER'), true) }}"
 
 # Directory where baked unattended ISOs live (derived from global inventory 'iso_images.output_dir')

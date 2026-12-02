@@ -4,7 +4,7 @@
 #   ansible-vault create vault/vault.yml
 #   ansible-vault edit vault/vault.yml
 
-# Windows Server Domain Controller (WinSvrAD)
+# Windows Server Domain Controller (ActiveDirectoryDomainServices)
 vault_win_ad_safe_mode_password: "CHANGE_ME_StrongDsrmPassword!2026"
 
 # AWX (do NOT include ', ", or \ in vault_awx_pg_password)

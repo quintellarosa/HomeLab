@@ -25,14 +25,14 @@
     - InSync
     - OpenLogi
     - KVM
-    #- CreateKernel-basedVirtualMachine
+    #- VM
 
     - Docker
     - PostgreSQL
-    - K8sMasterInstall
-    - K8sCNICilium
-    - K8sMetalLB
-    - K8sCertManager
-    - K8sStorageClass
+    - Master
+    - CNICilium
+    - MetalLB
+    - CertManager
+    - StorageClass
     - SplitDNS
-    - K8sDeploys
+    - Deploys

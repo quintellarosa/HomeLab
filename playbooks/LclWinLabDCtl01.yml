@@ -15,6 +15,6 @@
   vars_files:
     - ../vault/vault.yml
   roles:
-    - WinSvrAD
-    - WinSvrDNS
-    - WinSvrDHCP
+    - ActiveDirectoryDomainServices
+    - DNS
+    - DHCP
