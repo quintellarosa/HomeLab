@@ -1,0 +1,81 @@
+# Managed by Ansible (CreateKernel-basedVirtualMachine role)
+# Applies inventory MAC-derived static IP (or DHCP when no MAC was specified) and hostname on Windows guests.
+$ErrorActionPreference = 'Continue'
+Start-Transcript -Path 'C:\Windows\Temp\homelab-netcfg.log' -Append
+
+$ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$ConfigPath = Join-Path $ScriptDir 'homelab-netcfg.json'
+
+if (-not (Test-Path $ConfigPath)) {
+    Write-Host "homelab-netcfg.json not found next to apply-network.ps1; skipping."
+    Stop-Transcript
+    exit 0
+}
+
+$Cfg = Get-Content -Path $ConfigPath -Raw | ConvertFrom-Json
+
+# Wait briefly for VirtIO network adapters to finish initializing after driver installation
+for ($attempt = 0; $attempt -lt 15; $attempt++) {
+    $Adapters = @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue)
+    if ($Adapters.Count -gt 0) { break }
+    Start-Sleep -Seconds 2
+}
+
+foreach ($Nic in @($Cfg.nics)) {
+    $TargetAdapter = $null
+    if ($Nic.mac -and $Nic.mac.Trim().Length -gt 0) {
+        $WantMac = ($Nic.mac -replace '[:-]', '').ToUpperInvariant()
+        $TargetAdapter = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {
+            (($_.MacAddress -replace '[:-]', '').ToUpperInvariant()) -eq $WantMac
+        } | Select-Object -First 1
+    } else {
+        $TargetAdapter = Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object {
+            $_.Status -ne 'Disabled'
+        } | Select-Object -First 1
+    }
+
+    if (-not $TargetAdapter) {
+        Write-Warning "No matching Windows network adapter found for NIC '$($Nic.key)' (MAC '$($Nic.mac)')."
+        continue
+    }
+
+    $IfIndex = $TargetAdapter.ifIndex
+    Write-Host "Configuring adapter '$($TargetAdapter.Name)' (ifIndex=$IfIndex, MAC=$($TargetAdapter.MacAddress)) in mode '$($Nic.mode)'..."
+
+    if ($Nic.mode -eq 'static') {
+        Set-NetIPInterface -InterfaceIndex $IfIndex -AddressFamily IPv4 -Dhcp Disabled -ErrorAction SilentlyContinue
+        Get-NetIPAddress -InterfaceIndex $IfIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue | Remove-NetIPAddress -Confirm:$false -ErrorAction SilentlyContinue
+        Get-NetRoute -InterfaceIndex $IfIndex -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Remove-NetRoute -Confirm:$false -ErrorAction SilentlyContinue
+
+        $IpParams = @{
+            InterfaceIndex = $IfIndex
+            IPAddress      = $Nic.ip
+            PrefixLength   = [int]$Nic.prefix_length
+        }
+        if ($Nic.is_primary -and $Nic.gateway -and $Nic.gateway.Trim().Length -gt 0) {
+            $IpParams['DefaultGateway'] = $Nic.gateway
+        }
+        New-NetIPAddress @IpParams -ErrorAction Stop | Out-Null
+
+        $DnsList = @($Nic.dns | Where-Object { $_ -and $_.Trim().Length -gt 0 })
+        if ($DnsList.Count -gt 0) {
+            Set-DnsClientServerAddress -InterfaceIndex $IfIndex -ServerAddresses $DnsList -ErrorAction SilentlyContinue
+        }
+        if ($Nic.domain -and $Nic.domain.Trim().Length -gt 0) {
+            Set-DnsClient -InterfaceIndex $IfIndex -ConnectionSpecificSuffix $Nic.domain -RegisterThisConnectionsAddress $true -ErrorAction SilentlyContinue
+        }
+    } else {
+        Get-NetIPAddress -InterfaceIndex $IfIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue | Remove-NetIPAddress -Confirm:$false -ErrorAction SilentlyContinue
+        Get-NetRoute -InterfaceIndex $IfIndex -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Remove-NetRoute -Confirm:$false -ErrorAction SilentlyContinue
+        Set-NetIPInterface -InterfaceIndex $IfIndex -AddressFamily IPv4 -Dhcp Enabled -ErrorAction SilentlyContinue
+        Set-DnsClientServerAddress -InterfaceIndex $IfIndex -ResetServerAddresses -ErrorAction SilentlyContinue
+    }
+}
+
+# Set guest computer name to match inventory VM name (takes effect after reboot)
+if ($Cfg.hostname -and $Cfg.hostname.Trim().Length -gt 0 -and ($env:COMPUTERNAME -ne $Cfg.hostname.Trim())) {
+    Write-Host "Renaming computer from '$env:COMPUTERNAME' to '$($Cfg.hostname.Trim())'..."
+    Rename-Computer -NewName $Cfg.hostname.Trim() -Force -ErrorAction SilentlyContinue
+}
+
+Stop-Transcript

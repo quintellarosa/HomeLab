@@ -1,0 +1,1012 @@
+---
+# Provision a single KVM/libvirt VM (_kvm_vm_name) from hostvars[_kvm_vm_name]
+
+- name: "Load inventory specification for VM '{{ _kvm_vm_name }}'"
+  ansible.builtin.set_fact:
+    _kvm_vm_spec:
+      name: "{{ _kvm_vm_name }}"
+      start_on_host_boot: "{{ hostvars[_kvm_vm_name]['start_on_host_boot'] | default(false) | bool }}"
+      architecture: "{{ hostvars[_kvm_vm_name]['architecture'] | default({'name': 'x86_64'}) }}"
+      cpu: "{{ hostvars[_kvm_vm_name]['cpu'] | default({'sockets': 1, 'cores': 2, 'threads': 1}) }}"
+      ram: "{{ hostvars[_kvm_vm_name]['ram'] | default({'amount': 2048, 'unit': 'MiB', 'shared': false}) }}"
+      chipset: "{{ hostvars[_kvm_vm_name]['chipset'] | default('q35') }}"
+      firmware: "{{ hostvars[_kvm_vm_name]['firmware'] | default({'type': 'UEFI'}) }}"
+      disks: "{{ hostvars[_kvm_vm_name]['disks'] | default({}) }}"
+      pci: "{{ hostvars[_kvm_vm_name]['pci'] | default({}) }}"
+      nics: "{{ hostvars[_kvm_vm_name]['nics'] | default({}) }}"
+      os: "{{ hostvars[_kvm_vm_name]['os'] | default({}) }}"
+      tpm: "{{ hostvars[_kvm_vm_name]['tpm'] | default(omit) }}"
+
+- name: "Check whether libvirt domain '{{ _kvm_vm_name }}' already exists"
+  ansible.builtin.command:
+    argv:
+      - virsh
+      - dominfo
+      - "{{ _kvm_vm_name }}"
+  register: _kvm_vm_dominfo
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: "Determine existing VM state for '{{ _kvm_vm_name }}'"
+  ansible.builtin.set_fact:
+    _kvm_vm_exists: "{{ _kvm_vm_dominfo.rc == 0 }}"
+    _kvm_vm_cur_autostart: "{{ 'Autostart:' in (_kvm_vm_dominfo.stdout | default('')) and (_kvm_vm_dominfo.stdout is regex('(?m)^Autostart:\\s+enable')) }}"
+
+- name: "Reconcile autostart on existing VM '{{ _kvm_vm_name }}' (without recreating)"
+  when:
+    - _kvm_vm_exists | bool
+    - not (kvm_vm_force_recreate | bool)
+  block:
+    - name: "Enable autostart on existing VM '{{ _kvm_vm_name }}'"
+      ansible.builtin.command:
+        argv:
+          - virsh
+          - autostart
+          - "{{ _kvm_vm_name }}"
+      when:
+        - _kvm_vm_spec.start_on_host_boot | bool
+        - not (_kvm_vm_cur_autostart | bool)
+        - not ansible_check_mode
+      changed_when: true
+
+    - name: "Disable autostart on existing VM '{{ _kvm_vm_name }}'"
+      ansible.builtin.command:
+        argv:
+          - virsh
+          - autostart
+          - --disable
+          - "{{ _kvm_vm_name }}"
+      when:
+        - not (_kvm_vm_spec.start_on_host_boot | bool)
+        - _kvm_vm_cur_autostart | bool
+        - not ansible_check_mode
+      changed_when: true
+
+    - name: "Skip recreation for existing VM '{{ _kvm_vm_name }}'"
+      ansible.builtin.debug:
+        msg: >-
+          VM '{{ _kvm_vm_name }}' already exists in libvirt (skipping creation;
+          pass '-e kvm_vm_force_recreate=true' to recreate).
+
+- name: "Resolve hardware, MAC-to-IP networking, PCI passthrough, and build virt-install plan for '{{ _kvm_vm_name }}'"
+  when: (not (_kvm_vm_exists | bool)) or (kvm_vm_force_recreate | bool)
+  block:
+    - name: "Resolve and validate VM '{{ _kvm_vm_name }}' hardware, MAC-derived IPs, PCI devices, disks, NICs, ISO, and osinfo"
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - |
+            import ipaddress
+            import json
+            import os
+            import re
+            import shutil
+            import subprocess
+            import sys
+
+            (
+                spec_json,
+                networks_json,
+                global_domain,
+                iso_dir,
+                disk_dir,
+                default_disk_fmt,
+                graphics_type,
+                graphics_listen,
+                enable_tpm_str,
+                attach_netcfg_iso_str,
+                check_mode_str,
+            ) = sys.argv[1:12]
+
+            spec = json.loads(spec_json)
+            networks_map = json.loads(networks_json) if networks_json else {}
+            global_domain = (global_domain or "").strip()
+            enable_tpm_default = enable_tpm_str.lower() == "true"
+            attach_netcfg_iso = attach_netcfg_iso_str.lower() == "true"
+            is_check_mode = check_mode_str.lower() == "true"
+            vm_name = spec["name"]
+            errors = []
+
+            # 1. Architecture & chipset
+            arch_cfg = spec.get("architecture") or {}
+            arch = str(arch_cfg.get("name") or "x86_64").strip()
+            chipset = str(spec.get("chipset") or "q35").strip()
+
+            # 2. CPU topology
+            cpu_cfg = spec.get("cpu") or {}
+            sockets = int(cpu_cfg.get("sockets") or 1)
+            cores = int(cpu_cfg.get("cores") or 2)
+            threads = int(cpu_cfg.get("threads") or 1)
+            vcpus = sockets * cores * threads
+            if vcpus <= 0:
+                errors.append(f"Invalid CPU topology for {vm_name}: sockets={sockets}, cores={cores}, threads={threads}")
+
+            # 3. RAM conversion to MiB
+            ram_cfg = spec.get("ram") or {}
+            ram_amount = float(ram_cfg.get("amount") or 2048)
+            ram_unit = str(ram_cfg.get("unit") or "MiB").strip().lower()
+            unit_mult_mib = {
+                "kib": 1.0 / 1024.0,
+                "kb": 1.0 / 1024.0,
+                "k": 1.0 / 1024.0,
+                "mib": 1.0,
+                "mb": 1.0,
+                "m": 1.0,
+                "gib": 1024.0,
+                "gb": 1024.0,
+                "g": 1024.0,
+                "tib": 1024.0 * 1024.0,
+                "tb": 1024.0 * 1024.0,
+            }
+            if ram_unit not in unit_mult_mib:
+                errors.append(f"Unsupported RAM unit '{ram_cfg.get('unit')}' for {vm_name}")
+                memory_mib = 2048
+            else:
+                memory_mib = max(256, int(round(ram_amount * unit_mult_mib[ram_unit])))
+            ram_shared = bool(ram_cfg.get("shared", False))
+
+            # 4. OS metadata & dynamic osinfo short-id resolution
+            os_cfg = spec.get("os") or {}
+            os_mfg = str(os_cfg.get("manufacturer") or "").strip().lower()
+            os_name = str(os_cfg.get("name") or "").strip().lower()
+            os_family = str(os_cfg.get("family") or "").strip().lower()
+            os_ver = str(os_cfg.get("version") or "").strip().lower()
+            is_windows = ("windows" in os_name) or ("microsoft" in os_mfg)
+
+            available_osinfo = set()
+            if shutil.which("osinfo-query"):
+                try:
+                    raw_os = subprocess.check_output(
+                        ["osinfo-query", "-f", "short-id", "os"],
+                        stderr=subprocess.DEVNULL,
+                        text=True,
+                    )
+                    for line in raw_os.splitlines():
+                        sid = line.strip()
+                        if sid and not sid.startswith("-") and sid.lower() != "short id":
+                            available_osinfo.add(sid)
+                except Exception:
+                    pass
+
+            candidates = []
+            if is_windows:
+                if "server" in os_family:
+                    ver_short = os_ver[-2:] if len(os_ver) == 4 and os_ver.startswith("20") else os_ver
+                    candidates.extend([f"win2k{ver_short}", "win2k25", "win2k22", "win2k19"])
+                else:
+                    candidates.extend([f"win{os_ver}", "win11", "win10"])
+            elif any(x in os_name or x in os_mfg for x in ("redhat", "rhel")):
+                major = os_ver.split(".")[0] if os_ver else ""
+                if os_ver and "." in os_ver:
+                    candidates.append(f"rhel{os_ver}")
+                if major:
+                    candidates.extend([f"rhel{major}.0", f"rhel{major}-unknown"])
+                candidates.extend(["rhel10.0", "rhel9.0", "linux2024", "linux2022"])
+            elif "ubuntu" in os_name:
+                if os_ver:
+                    candidates.append(f"ubuntu{os_ver}")
+                candidates.extend(["ubuntu24.04", "ubuntu22.04", "linux2024", "linux2022"])
+            elif "fedora" in os_name:
+                if os_ver:
+                    candidates.append(f"fedora{os_ver}")
+                candidates.extend(["fedora-unknown", "linux2024", "linux2022"])
+            elif "alma" in os_name:
+                major = os_ver.split(".")[0] if os_ver else ""
+                if major:
+                    candidates.extend([f"almalinux{major}", f"rhel{major}.0", f"rhel{major}-unknown"])
+            elif "rocky" in os_name:
+                major = os_ver.split(".")[0] if os_ver else ""
+                if major:
+                    candidates.extend([f"rocky{major}", f"rhel{major}.0", f"rhel{major}-unknown"])
+            elif "debian" in os_name:
+                if os_ver:
+                    candidates.append(f"debian{os_ver}")
+                candidates.extend(["debian12", "linux2024", "linux2022"])
+
+            osinfo_arg = "detect=on,require=off"
+            for cand in candidates:
+                if cand in available_osinfo:
+                    osinfo_arg = cand
+                    break
+
+            # 5. ISO path resolution
+            iso_spec = str(os_cfg.get("iso") or "").strip()
+            iso_path = ""
+            if iso_spec:
+                iso_path = iso_spec if os.path.isabs(iso_spec) else os.path.join(iso_dir, iso_spec)
+                if not os.path.isfile(iso_path):
+                    errors.append(
+                        f"ISO file '{iso_path}' not found for VM '{vm_name}'. "
+                        f"Run 'ansible-playbook playbooks/BuildISOs.yml -K --ask-vault-pass' first or check os.iso."
+                    )
+
+            # 6. Virtual disks
+            disks_cfg = spec.get("disks") or {}
+            disks_plan = []
+            disk_unit_map = {
+                "mib": ("M", 1.0 / 1024.0),
+                "mb": ("M", 1.0 / 1024.0),
+                "m": ("M", 1.0 / 1024.0),
+                "gib": ("G", 1.0),
+                "gb": ("G", 1.0),
+                "g": ("G", 1.0),
+                "tib": ("T", 1024.0),
+                "tb": ("T", 1024.0),
+                "t": ("T", 1024.0),
+            }
+            for dkey in sorted(disks_cfg.keys()):
+                dval = disks_cfg[dkey] or {}
+                d_fmt = str(dval.get("format") or default_disk_fmt).strip().lower()
+                d_bus = str(dval.get("bus") or "virtio").strip().lower()
+                d_size_num = dval.get("size")
+                d_unit_raw = str(dval.get("unit") or "GiB").strip().lower()
+                if d_size_num is None or d_unit_raw not in disk_unit_map:
+                    errors.append(f"Invalid disk specification for {vm_name}.{dkey}: {dval}")
+                    continue
+                qemu_suffix, gib_mult = disk_unit_map[d_unit_raw]
+                d_path = str(dval.get("path") or os.path.join(disk_dir, f"{vm_name}-{dkey}.{d_fmt}")).strip()
+                disks_plan.append({
+                    "key": dkey,
+                    "path": d_path,
+                    "format": d_fmt,
+                    "bus": d_bus,
+                    "qemu_size": f"{int(d_size_num)}{qemu_suffix}",
+                    "size_gib": max(1, int(round(float(d_size_num) * gib_mult))),
+                })
+
+            # 7. PCI passthrough device resolution + host root-disk & running-VM safety checks
+            pci_cfg = spec.get("pci") or {}
+            pci_plan = []
+            storage_pci_types = {"ssd", "nvme", "hdd", "disk", "storage"}
+            if pci_cfg:
+                iommu_dir = "/sys/kernel/iommu_groups"
+                if not (os.path.isdir(iommu_dir) and os.listdir(iommu_dir)):
+                    errors.append(
+                        f"VM '{vm_name}' requests PCI passthrough ({pci_cfg}), but IOMMU groups are empty. "
+                        f"Run the KVM role and reboot with Intel VT-d / AMD-Vi enabled."
+                    )
+
+                lspci_lines = []
+                try:
+                    raw_lspci = subprocess.check_output(["lspci", "-Dnn"], text=True)
+                    lspci_lines = [ln.strip() for ln in raw_lspci.splitlines() if ln.strip()]
+                except Exception as exc:
+                    errors.append(f"Failed running 'lspci -Dnn' for PCI lookup on {vm_name}: {exc}")
+
+                mounted_blocks = set()
+                try:
+                    lsblk_out = subprocess.check_output(["lsblk", "-nrpo", "PKNAME,NAME,MOUNTPOINT"], text=True)
+                    for ln in lsblk_out.splitlines():
+                        parts = ln.split()
+                        if len(parts) >= 3 and parts[2]:
+                            mounted_blocks.add(os.path.basename(parts[0]))
+                            mounted_blocks.add(os.path.basename(parts[1]))
+                        elif len(parts) == 2 and parts[1].startswith("/"):
+                            mounted_blocks.add(os.path.basename(parts[0]))
+                except Exception:
+                    pass
+
+                # Detect PCI BDFs currently attached to other running VMs
+                running_vm_pci = {}
+                try:
+                    running_vms = [
+                        v.strip()
+                        for v in subprocess.check_output(
+                            ["virsh", "list", "--name", "--state-running"],
+                            stderr=subprocess.DEVNULL,
+                            text=True,
+                        ).splitlines()
+                        if v.strip() and v.strip() != vm_name
+                    ]
+                    addr_rx = re.compile(
+                        r"<address[^>]*domain=['\"]0x([0-9a-fA-F]+)['\"][^>]*bus=['\"]0x([0-9a-fA-F]+)['\"][^>]*slot=['\"]0x([0-9a-fA-F]+)['\"][^>]*function=['\"]0x([0-9a-fA-F]+)['\"]"
+                    )
+                    hostdev_rx = re.compile(r"<hostdev\b[^>]*type=['\"]pci['\"][^>]*>.*?</hostdev>", re.DOTALL)
+                    for rv in running_vms:
+                        rxml = subprocess.check_output(["virsh", "dumpxml", rv], stderr=subprocess.DEVNULL, text=True)
+                        for hd in hostdev_rx.findall(rxml):
+                            src_m = re.search(r"<source>.*?</source>", hd, re.DOTALL)
+                            if src_m:
+                                am = addr_rx.search(src_m.group(0))
+                                if am:
+                                    rbdf = f"{int(am.group(1),16):04x}:{int(am.group(2),16):02x}:{int(am.group(3),16):02x}.{int(am.group(4),16)}"
+                                    running_vm_pci[rbdf] = rv
+                except Exception:
+                    pass
+
+                # Support both flat schema (device0: "Samsung PM9A1", type: "SSD", format: true)
+                # and nested per-device dicts (device0: { name: "Samsung PM9A1", type: "SSD", format: true }).
+                default_pci_type = str(pci_cfg.get("type") or "").strip()
+                default_pci_format = bool(pci_cfg.get("format", False))
+                meta_keys = {"type", "format"}
+
+                for pkey in sorted(pci_cfg.keys()):
+                    if pkey in meta_keys:
+                        continue
+                    raw_val = pci_cfg[pkey]
+                    if isinstance(raw_val, dict):
+                        query = str(raw_val.get("name") or raw_val.get("device") or raw_val.get("query") or "").strip()
+                        dev_type = str(raw_val.get("type") or default_pci_type).strip()
+                        dev_format = bool(raw_val.get("format", default_pci_format))
+                    else:
+                        query = str(raw_val or "").strip()
+                        dev_type = default_pci_type
+                        dev_format = default_pci_format
+                    if not query:
+                        continue
+
+                    matches = []
+                    bdf_rx = re.match(r"^(?:([0-9a-fA-F]{4}):)?([0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7])$", query)
+                    ven_dev_rx = re.match(r"^([0-9a-fA-F]{4}:[0-9a-fA-F]{4})$", query)
+                    if bdf_rx:
+                        dom = (bdf_rx.group(1) or "0000").lower()
+                        bdf = f"{dom}:{bdf_rx.group(2).lower()}"
+                        matches = [ln for ln in lspci_lines if ln.lower().startswith(bdf + " ")]
+                    elif ven_dev_rx:
+                        needle = f"[{ven_dev_rx.group(1).lower()}]"
+                        matches = [ln for ln in lspci_lines if needle in ln.lower()]
+                    else:
+                        tokens = [t.lower() for t in re.split(r"\s+", query) if t]
+                        matches = [ln for ln in lspci_lines if all(t in ln.lower() for t in tokens)]
+
+                    if len(matches) != 1:
+                        errors.append(
+                            f"PCI device '{pkey}: {query}' for VM '{vm_name}' matched {len(matches)} host device(s) "
+                            f"(expected exactly 1): {matches}"
+                        )
+                        continue
+
+                    bdf = matches[0].split()[0]
+                    is_nvme_class = "[0108]" in matches[0]
+                    is_storage_class = bool(re.search(r"\[010[0-8]\]", matches[0]))
+                    is_storage = (dev_type.lower() in storage_pci_types) or (dev_type == "" and is_storage_class)
+
+                    if dev_format and not is_storage:
+                        errors.append(
+                            f"PCI device '{pkey}: {query}' ({bdf}) has format=true, but type '{dev_type}' is not a storage device."
+                        )
+                        continue
+
+                    if bdf in running_vm_pci:
+                        errors.append(
+                            f"PCI device '{query}' ({bdf}) is currently attached to running VM '{running_vm_pci[bdf]}'. "
+                            f"Shut down '{running_vm_pci[bdf]}' before attaching or formatting it for '{vm_name}'."
+                        )
+                        continue
+
+                    pci_sys_dir = os.path.join("/sys/bus/pci/devices", bdf)
+                    host_block_hits = []
+                    if os.path.isdir(pci_sys_dir):
+                        for root_d, dirs_d, _ in os.walk(pci_sys_dir):
+                            if os.path.basename(root_d) == "block":
+                                for bdev in dirs_d:
+                                    if bdev in mounted_blocks or any(mb.startswith(bdev) for mb in mounted_blocks):
+                                        host_block_hits.append(bdev)
+                    if host_block_hits:
+                        errors.append(
+                            f"SAFETY ABORT: PCI device '{query}' ({bdf}) hosts mounted OS block device(s) "
+                            f"{host_block_hits}. Refusing PCI passthrough to protect the hypervisor!"
+                        )
+                        continue
+
+                    pci_plan.append({
+                        "key": pkey,
+                        "query": query,
+                        "bdf": bdf,
+                        "type": dev_type or ("NVMe" if is_nvme_class else "PCI"),
+                        "is_storage": is_storage,
+                        "is_nvme": is_nvme_class,
+                        "format": dev_format and is_storage,
+                        "description": matches[0],
+                    })
+
+            # 8. Network interfaces + deterministic MAC-to-IP derivation from inventory 'networks'
+            nics_cfg = spec.get("nics") or {}
+            nics_plan = []
+            for idx, nkey in enumerate(sorted(nics_cfg.keys())):
+                nval = nics_cfg[nkey] or {}
+                src_net = str(nval.get("source") or "").strip()
+                if not src_net:
+                    errors.append(f"NIC '{nkey}' on VM '{vm_name}' is missing 'source' network name.")
+                    continue
+                net_chk = subprocess.run(
+                    ["virsh", "net-info", src_net],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                if net_chk.returncode != 0:
+                    errors.append(
+                        f"Libvirt network '{src_net}' referenced by {vm_name}.nics.{nkey} does not exist. "
+                        f"Run the KVM role first to create it."
+                    )
+
+                raw_model = str(nval.get("device_model") or "virtio").strip().lower()
+                model = "virtio" if raw_model in ("virtio-net-pci", "virtio-net", "virtio") else raw_model
+
+                mac = str(nval.get("mac_address") or "").strip().lower()
+                net_def = networks_map.get(src_net) or {}
+                dns_cfg = net_def.get("dns") or {}
+                dns_list = [str(x).strip() for x in (dns_cfg.get("primary"), dns_cfg.get("secondary")) if x and str(x).strip()]
+                gateway = str(net_def.get("gateway") or "").strip()
+                dhcp_cfg = net_def.get("dhcp") or {}
+                libvirt_dhcp = bool(dhcp_cfg.get("libvirt", False))
+
+                if not mac:
+                    # No MAC defined -> allow the VM to obtain its IP via DHCP
+                    nics_plan.append({
+                        "key": nkey,
+                        "network": src_net,
+                        "model": model,
+                        "mac": "",
+                        "mode": "dhcp",
+                        "ip": "",
+                        "prefix_length": int(net_def.get("prefix_length") or 24),
+                        "netmask": str(net_def.get("netmask") or ""),
+                        "gateway": gateway,
+                        "dns": dns_list,
+                        "domain": global_domain,
+                        "is_primary": idx == 0,
+                        "libvirt_dhcp": libvirt_dhcp,
+                    })
+                    continue
+
+                if not re.match(r"^[0-9a-f][02468ace](:[0-9a-f]{2}){5}$", mac):
+                    errors.append(f"Invalid unicast MAC address '{mac}' on {vm_name}.nics.{nkey}.")
+                    continue
+
+                if not net_def or not net_def.get("base"):
+                    errors.append(
+                        f"Network '{src_net}' referenced by {vm_name}.nics.{nkey} is missing 'base' definition in inventory 'networks'."
+                    )
+                    continue
+
+                prefix_len = int(net_def.get("prefix_length") or 24)
+                try:
+                    ipv4_net = ipaddress.IPv4Network(f"{net_def['base']}/{prefix_len}", strict=False)
+                except ValueError as exc:
+                    errors.append(f"Invalid network definition for '{src_net}': {exc}")
+                    continue
+
+                netmask = str(net_def.get("netmask") or ipv4_net.netmask)
+                base_octets = [int(o) for o in str(ipv4_net.network_address).split(".")]
+                mac_bytes = [int(h, 16) for h in mac.split(":")]
+
+                # MAC-to-IP rules:
+                # /24 -> last 1 octet from MAC (mac_bytes[5])
+                # /16 -> last 2 octets from MAC (mac_bytes[4], mac_bytes[5])
+                # /8  -> last 3 octets from MAC (mac_bytes[3], mac_bytes[4], mac_bytes[5])
+                # other CIDR prefix (8 < p <= 30) -> bitwise host-bits mask from last 3 MAC octets
+                if prefix_len == 24:
+                    derived_ip = ipaddress.IPv4Address(f"{base_octets[0]}.{base_octets[1]}.{base_octets[2]}.{mac_bytes[5]}")
+                elif prefix_len == 16:
+                    derived_ip = ipaddress.IPv4Address(f"{base_octets[0]}.{base_octets[1]}.{mac_bytes[4]}.{mac_bytes[5]}")
+                elif prefix_len == 8:
+                    derived_ip = ipaddress.IPv4Address(f"{base_octets[0]}.{mac_bytes[3]}.{mac_bytes[4]}.{mac_bytes[5]}")
+                elif 8 < prefix_len <= 30:
+                    mac_host_24 = (mac_bytes[3] << 16) | (mac_bytes[4] << 8) | mac_bytes[5]
+                    host_mask = (1 << (32 - prefix_len)) - 1
+                    derived_ip = ipaddress.IPv4Address(int(ipv4_net.network_address) | (mac_host_24 & host_mask))
+                else:
+                    errors.append(
+                        f"Unsupported prefix_length '/{prefix_len}' on network '{src_net}' for MAC-to-IP derivation on {vm_name}.{nkey}."
+                    )
+                    continue
+
+                derived_ip_str = str(derived_ip)
+                if derived_ip not in ipv4_net or derived_ip == ipv4_net.network_address or derived_ip == ipv4_net.broadcast_address:
+                    errors.append(
+                        f"MAC '{mac}' on {vm_name}.{nkey} derives unusable address '{derived_ip_str}' for {ipv4_net}."
+                    )
+                    continue
+                if gateway and derived_ip_str == gateway:
+                    errors.append(
+                        f"MAC '{mac}' on {vm_name}.{nkey} derives '{derived_ip_str}', which collides with network '{src_net}' gateway '{gateway}'."
+                    )
+                    continue
+
+                nics_plan.append({
+                    "key": nkey,
+                    "network": src_net,
+                    "model": model,
+                    "mac": mac,
+                    "mode": "static",
+                    "ip": derived_ip_str,
+                    "prefix_length": prefix_len,
+                    "netmask": netmask,
+                    "gateway": gateway,
+                    "dns": dns_list,
+                    "domain": global_domain,
+                    "is_primary": idx == 0,
+                    "libvirt_dhcp": libvirt_dhcp,
+                })
+
+            # 9. Firmware, TPM, Video, and optional HOMELABCFG network seed ISO
+            fw_cfg = spec.get("firmware") or {}
+            fw_type = str(fw_cfg.get("type") or "UEFI").strip().upper()
+            fw_path = str(fw_cfg.get("path") or "").strip()
+            if fw_path and not os.path.isfile(fw_path):
+                errors.append(f"Configured firmware.path '{fw_path}' for VM '{vm_name}' does not exist.")
+
+            tpm_explicit = spec.get("tpm")
+            use_tpm = (bool(tpm_explicit) if tpm_explicit is not None else (enable_tpm_default and is_windows)) and bool(shutil.which("swtpm"))
+            video_model = "qxl" if is_windows else "virtio"
+
+            netcfg_iso_path = os.path.join(disk_dir, f"{vm_name}-netcfg.iso") if (attach_netcfg_iso and nics_plan) else ""
+
+            # 10. Assemble deterministic virt-install --print-xml --dry-run --import command
+            cmd = [
+                "virt-install",
+                "--print-xml",
+                "--dry-run",
+                "--import",
+                "--name", vm_name,
+                "--arch", arch,
+                "--machine", chipset,
+                "--vcpus", f"{vcpus},sockets={sockets},cores={cores},threads={threads}",
+                "--cpu", "host-passthrough",
+                "--memory", str(memory_mib),
+                "--osinfo", osinfo_arg,
+            ]
+            if ram_shared:
+                cmd.extend(["--memorybacking", "source.type=memfd,access.mode=shared"])
+
+            if fw_type in ("UEFI", "EFI"):
+                if fw_path:
+                    cmd.extend(["--boot", f"loader={fw_path},loader.readonly=yes,loader.type=pflash"])
+                else:
+                    cmd.extend(["--boot", "uefi"])
+
+            # Boot order 1 -> primary disk (or first PCI device when no virtual disks exist)
+            # Boot order 2 -> installation ISO; netcfg seed ISO gets NO boot.order so UEFI never tries to boot it
+            boot_order_assigned = False
+            if disks_plan:
+                for idx, d in enumerate(disks_plan):
+                    d_opt = f"path={d['path']},size={d['size_gib']},format={d['format']},bus={d['bus']},discard=unmap"
+                    if idx == 0:
+                        d_opt += ",boot.order=1"
+                        boot_order_assigned = True
+                    cmd.extend(["--disk", d_opt])
+            elif not iso_path and not netcfg_iso_path:
+                cmd.extend(["--disk", "none"])
+
+            for p in pci_plan:
+                h_opt = f"{p['bdf']},driver.name=vfio"
+                if (not boot_order_assigned) and p["is_storage"]:
+                    h_opt += ",boot.order=1"
+                    boot_order_assigned = True
+                cmd.extend(["--hostdev", h_opt])
+
+            if iso_path:
+                cd_order = 2 if boot_order_assigned else 1
+                cmd.extend(["--disk", f"path={iso_path},device=cdrom,bus=sata,readonly=on,boot.order={cd_order}"])
+
+            if netcfg_iso_path:
+                netcfg_opt = f"path={netcfg_iso_path},device=cdrom,format=raw,bus=sata,readonly=on"
+                if is_check_mode and not os.path.exists(netcfg_iso_path):
+                    netcfg_opt += ",size=1"
+                cmd.extend(["--disk", netcfg_opt])
+
+            for n in nics_plan:
+                n_opt = f"network={n['network']},model={n['model']}"
+                if n["mac"]:
+                    n_opt += f",mac={n['mac']}"
+                cmd.extend(["--network", n_opt])
+
+            cmd.extend([
+                "--graphics", f"{graphics_type},listen={graphics_listen}",
+                "--video", video_model,
+                "--channel", "unix,target.type=virtio,name=org.qemu.guest_agent.0",
+                "--noautoconsole",
+            ])
+            if use_tpm:
+                cmd.extend(["--tpm", "backend.type=emulator,backend.version=2.0,model=tpm-crb"])
+            if is_check_mode:
+                cmd.extend(["--check", "mac_in_use=off"])
+
+            print(json.dumps({
+                "ok": len(errors) == 0,
+                "errors": errors,
+                "vm_name": vm_name,
+                "domain": global_domain,
+                "osinfo": osinfo_arg,
+                "is_windows": is_windows,
+                "iso_path": iso_path,
+                "netcfg_iso_path": netcfg_iso_path,
+                "disks": disks_plan,
+                "pci": pci_plan,
+                "nics": nics_plan,
+                "virt_install_cmd": cmd,
+            }))
+          - "{{ _kvm_vm_spec | to_json }}"
+          - "{{ (networks | default({})) | to_json }}"
+          - "{{ domain | default('') }}"
+          - "{{ kvm_vm_iso_dir }}"
+          - "{{ kvm_vm_disk_dir }}"
+          - "{{ kvm_vm_disk_format }}"
+          - "{{ kvm_vm_graphics }}"
+          - "{{ kvm_vm_graphics_listen }}"
+          - "{{ kvm_vm_enable_tpm | string }}"
+          - "{{ kvm_vm_attach_netcfg_iso | string }}"
+          - "{{ ansible_check_mode | string }}"
+      register: _kvm_vm_plan_cmd
+      changed_when: false
+      check_mode: false
+
+    - name: "Parse provisioning plan for VM '{{ _kvm_vm_name }}'"
+      ansible.builtin.set_fact:
+        _kvm_vm_plan: "{{ _kvm_vm_plan_cmd.stdout | from_json }}"
+
+    - name: "Fail if VM '{{ _kvm_vm_name }}' provisioning plan validation failed"
+      ansible.builtin.assert:
+        that:
+          - _kvm_vm_plan.ok | bool
+        fail_msg: >-
+          VM '{{ _kvm_vm_name }}' validation failed:
+          {{ _kvm_vm_plan.errors | join(' | ') }}
+
+    - name: "Register static libvirt DHCP host reservations on libvirt-DHCP networks for '{{ _kvm_vm_name }}'"
+      when:
+        - kvm_vm_register_libvirt_dhcp_host | bool
+        - not ansible_check_mode
+        - item.mode == 'static'
+        - item.libvirt_dhcp | bool
+      loop: "{{ _kvm_vm_plan.nics }}"
+      loop_control:
+        label: "{{ item.network }}: {{ item.mac }} -> {{ item.ip }}"
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - |
+            import subprocess
+            import sys
+
+            net_name, vm_name, mac, ip = sys.argv[1:5]
+            xml_out = subprocess.check_output(["virsh", "net-dumpxml", net_name], text=True)
+            entry = f"<host mac='{mac}' name='{vm_name}' ip='{ip}'/>"
+            if f"mac='{mac}'" in xml_out.lower() and f"ip='{ip}'" in xml_out:
+                print("UNCHANGED")
+                sys.exit(0)
+            action = "modify" if (f"mac='{mac}'" in xml_out.lower()) else "add-last"
+            subprocess.check_call(
+                ["virsh", "net-update", net_name, action, "ip-dhcp-host", entry, "--live", "--config"],
+                stdout=subprocess.DEVNULL,
+            )
+            print("CHANGED")
+          - "{{ item.network }}"
+          - "{{ _kvm_vm_name }}"
+          - "{{ item.mac }}"
+          - "{{ item.ip }}"
+      register: _kvm_vm_dhcp_res
+      changed_when: "'CHANGED' in (_kvm_vm_dhcp_res.stdout | default(''))"
+
+    - name: "Build per-VM HOMELABCFG network seed ISO for '{{ _kvm_vm_name }}'"
+      when:
+        - (_kvm_vm_plan.netcfg_iso_path | length) > 0
+        - not ansible_check_mode
+      block:
+        - name: "Create temporary staging directory for '{{ _kvm_vm_name }}' HOMELABCFG ISO"
+          ansible.builtin.tempfile:
+            state: directory
+            prefix: "homelab-netcfg-{{ _kvm_vm_name }}-"
+          register: _kvm_vm_netcfg_stage
+
+        - name: "Write homelab-netcfg.json for VM '{{ _kvm_vm_name }}'"
+          ansible.builtin.copy:
+            content: >-
+              {{
+                {
+                  'hostname': _kvm_vm_plan.vm_name,
+                  'domain': _kvm_vm_plan.domain,
+                  'fqdn': (_kvm_vm_plan.vm_name ~ '.' ~ _kvm_vm_plan.domain) if (_kvm_vm_plan.domain | length > 0) else _kvm_vm_plan.vm_name,
+                  'nics': _kvm_vm_plan.nics
+                } | to_nice_json
+              }}
+            dest: "{{ _kvm_vm_netcfg_stage.path }}/homelab-netcfg.json"
+            mode: "0644"
+
+        - name: "Render apply-network.sh for VM '{{ _kvm_vm_name }}'"
+          ansible.builtin.template:
+            src: apply-network.sh.j2
+            dest: "{{ _kvm_vm_netcfg_stage.path }}/apply-network.sh"
+            mode: "0755"
+
+        - name: "Render apply-network.ps1 for VM '{{ _kvm_vm_name }}'"
+          ansible.builtin.template:
+            src: apply-network.ps1.j2
+            dest: "{{ _kvm_vm_netcfg_stage.path }}/apply-network.ps1"
+            mode: "0644"
+
+        - name: "Pack HOMELABCFG seed ISO for VM '{{ _kvm_vm_name }}'"
+          ansible.builtin.command:
+            argv:
+              - xorriso
+              - -as
+              - mkisofs
+              - -o
+              - "{{ _kvm_vm_plan.netcfg_iso_path }}"
+              - -V
+              - HOMELABCFG
+              - -J
+              - -R
+              - "{{ _kvm_vm_netcfg_stage.path }}"
+          changed_when: true
+
+        - name: "Ensure HOMELABCFG seed ISO is readable by QEMU/libvirt"
+          ansible.builtin.file:
+            path: "{{ _kvm_vm_plan.netcfg_iso_path }}"
+            mode: "0644"
+      always:
+        - name: "Clean up HOMELABCFG temporary staging directory for '{{ _kvm_vm_name }}'"
+          ansible.builtin.file:
+            path: "{{ _kvm_vm_netcfg_stage.path }}"
+            state: absent
+          when:
+            - _kvm_vm_netcfg_stage is defined
+            - _kvm_vm_netcfg_stage.path is defined
+
+    - name: "Destroy and undefine existing VM '{{ _kvm_vm_name }}' before recreation (kvm_vm_force_recreate=true)"
+      when:
+        - _kvm_vm_exists | bool
+        - kvm_vm_force_recreate | bool
+        - not ansible_check_mode
+      block:
+        - name: "Force-stop running VM '{{ _kvm_vm_name }}' before undefining"
+          ansible.builtin.command:
+            argv:
+              - virsh
+              - destroy
+              - "{{ _kvm_vm_name }}"
+          failed_when: false
+          changed_when: true
+
+        - name: "Undefine VM '{{ _kvm_vm_name }}' (including NVRAM and TPM state)"
+          ansible.builtin.command:
+            argv:
+              - virsh
+              - undefine
+              - "{{ _kvm_vm_name }}"
+              - --nvram
+              - --tpm
+          register: _kvm_vm_undefine
+          failed_when: false
+          changed_when: _kvm_vm_undefine.rc == 0
+
+        - name: "Fallback undefine VM '{{ _kvm_vm_name }}' without --tpm flag if needed"
+          ansible.builtin.command:
+            argv:
+              - virsh
+              - undefine
+              - "{{ _kvm_vm_name }}"
+              - --nvram
+          when: _kvm_vm_undefine.rc != 0
+          changed_when: true
+
+        - name: "Remove virtual disk images for '{{ _kvm_vm_name }}' when kvm_vm_delete_disks_on_recreate=true"
+          ansible.builtin.file:
+            path: "{{ item.path }}"
+            state: absent
+          loop: "{{ _kvm_vm_plan.disks }}"
+          loop_control:
+            label: "{{ item.path }}"
+          when: kvm_vm_delete_disks_on_recreate | bool
+
+    - name: "Format (wipe partition table and signatures on) passthrough PCI storage device(s) marked format: true for '{{ _kvm_vm_name }}'"
+      when:
+        - not ansible_check_mode
+        - item.is_storage | bool
+        - item.format | bool
+      loop: "{{ _kvm_vm_plan.pci }}"
+      loop_control:
+        label: "{{ item.key }}: {{ item.query }} ({{ item.bdf }}, type={{ item.type }}, format=true)"
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - |
+            import os
+            import shutil
+            import subprocess
+            import sys
+            import time
+
+            bdf, is_nvme_str, query = sys.argv[1:4]
+            is_nvme = is_nvme_str.lower() == "true"
+            pci_dir = os.path.join("/sys/bus/pci/devices", bdf)
+            if not os.path.isdir(pci_dir):
+                raise SystemExit(f"PCI device sysfs path not found: {pci_dir}")
+
+            def current_driver():
+                drv_link = os.path.join(pci_dir, "driver")
+                if os.path.islink(drv_link):
+                    return os.path.basename(os.path.realpath(drv_link))
+                return ""
+
+            def write_sysfs(path, value):
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write(value)
+
+            def find_block_devs():
+                found = []
+                for root_d, dirs_d, _ in os.walk(pci_dir):
+                    if os.path.basename(root_d) == "block":
+                        for bdev in sorted(dirs_d):
+                            if os.path.exists(os.path.join("/sys/block", bdev)):
+                                found.append(bdev)
+                return found
+
+            orig_driver = current_driver()
+            was_vfio = orig_driver == "vfio-pci"
+
+            try:
+                if was_vfio:
+                    if is_nvme:
+                        subprocess.call(["modprobe", "nvme"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    write_sysfs("/sys/bus/pci/drivers/vfio-pci/unbind", bdf)
+                    write_sysfs(os.path.join(pci_dir, "driver_override"), "nvme" if is_nvme else "")
+                    write_sysfs("/sys/bus/pci/drivers_probe", bdf)
+
+                block_devs = []
+                for _ in range(25):
+                    block_devs = find_block_devs()
+                    if block_devs:
+                        break
+                    time.sleep(0.4)
+
+                if not block_devs:
+                    raise SystemExit(
+                        f"Could not discover any Linux block device under PCI {bdf} ('{query}') after binding storage driver "
+                        f"(current driver: '{current_driver()}')."
+                    )
+
+                # Safety checks: refuse if any partition/device is mounted, swap, or held by LVM/mdraid/dm-crypt
+                lsblk_out = subprocess.check_output(["lsblk", "-nrpo", "PKNAME,NAME,MOUNTPOINT"], text=True)
+                mounted = set()
+                for ln in lsblk_out.splitlines():
+                    parts = ln.split()
+                    if len(parts) >= 3 and parts[2]:
+                        mounted.add(os.path.basename(parts[0]))
+                        mounted.add(os.path.basename(parts[1]))
+                    elif len(parts) == 2 and parts[1].startswith("/"):
+                        mounted.add(os.path.basename(parts[0]))
+
+                swaps_txt = open("/proc/swaps", "r", encoding="utf-8").read() if os.path.exists("/proc/swaps") else ""
+
+                for bdev in block_devs:
+                    if bdev in mounted or any(m.startswith(bdev) for m in mounted):
+                        raise SystemExit(f"SAFETY ABORT: Block device /dev/{bdev} ({bdf}) has a mounted host filesystem!")
+                    if f"/dev/{bdev}" in swaps_txt:
+                        raise SystemExit(f"SAFETY ABORT: Block device /dev/{bdev} ({bdf}) is used as active host swap!")
+                    sys_blk = os.path.join("/sys/block", bdev)
+                    holders_dir = os.path.join(sys_blk, "holders")
+                    if os.path.isdir(holders_dir) and os.listdir(holders_dir):
+                        raise SystemExit(f"SAFETY ABORT: Block device /dev/{bdev} ({bdf}) has active holders: {os.listdir(holders_dir)}")
+                    for entry in os.listdir(sys_blk):
+                        if entry.startswith(bdev):
+                            ph = os.path.join(sys_blk, entry, "holders")
+                            if os.path.isdir(ph) and os.listdir(ph):
+                                raise SystemExit(f"SAFETY ABORT: Partition /dev/{entry} ({bdf}) has active holders: {os.listdir(ph)}")
+
+                wipefs_bin = shutil.which("wipefs") or "/usr/sbin/wipefs"
+                zero_chunk = b"\x00" * (1024 * 1024)
+
+                for bdev in block_devs:
+                    dev_path = f"/dev/{bdev}"
+                    if os.path.exists(wipefs_bin):
+                        subprocess.check_call([wipefs_bin, "--all", "--force", dev_path], stdout=subprocess.DEVNULL)
+                    with open(dev_path, "r+b", buffering=0) as dfh:
+                        size_bytes = dfh.seek(0, os.SEEK_END)
+                        # Zero first 10 MiB (MBR, primary GPT, EFI partition headers)
+                        dfh.seek(0)
+                        for _ in range(min(10, max(1, size_bytes // len(zero_chunk)))):
+                            dfh.write(zero_chunk)
+                        # Zero last 2 MiB (backup GPT header)
+                        tail_len = min(2 * len(zero_chunk), size_bytes)
+                        if tail_len > 0:
+                            dfh.seek(size_bytes - tail_len)
+                            remaining = tail_len
+                            while remaining > 0:
+                                n = min(remaining, len(zero_chunk))
+                                dfh.write(zero_chunk[:n])
+                                remaining -= n
+                        os.fsync(dfh.fileno())
+                    print(f"FORMATTED {dev_path} ({bdf})")
+            finally:
+                if was_vfio:
+                    cur = current_driver()
+                    if cur and cur != "vfio-pci":
+                        write_sysfs(f"/sys/bus/pci/drivers/{cur}/unbind", bdf)
+                    write_sysfs(os.path.join(pci_dir, "driver_override"), "vfio-pci")
+                    write_sysfs("/sys/bus/pci/drivers_probe", bdf)
+                    write_sysfs(os.path.join(pci_dir, "driver_override"), "")
+                    if current_driver() != "vfio-pci":
+                        raise SystemExit(f"Failed to rebind PCI {bdf} back to vfio-pci (current driver: '{current_driver()}').")
+          - "{{ item.bdf }}"
+          - "{{ item.is_nvme | string }}"
+          - "{{ item.query }}"
+      changed_when: true
+
+    - name: "Check existing virtual disk images for VM '{{ _kvm_vm_name }}'"
+      ansible.builtin.stat:
+        path: "{{ item.path }}"
+      loop: "{{ _kvm_vm_plan.disks }}"
+      loop_control:
+        label: "{{ item.path }}"
+      register: _kvm_vm_disk_stats
+
+    - name: "Create missing virtual disk images for VM '{{ _kvm_vm_name }}'"
+      ansible.builtin.command:
+        argv:
+          - qemu-img
+          - create
+          - -f
+          - "{{ item.item.format }}"
+          - "{{ item.item.path }}"
+          - "{{ item.item.qemu_size }}"
+      loop: "{{ _kvm_vm_disk_stats.results }}"
+      loop_control:
+        label: "{{ item.item.path }} ({{ item.item.qemu_size }})"
+      when:
+        - not item.stat.exists
+        - not ansible_check_mode
+      changed_when: true
+
+    - name: "Generate libvirt domain XML for VM '{{ _kvm_vm_name }}' via virt-install --print-xml --dry-run"
+      ansible.builtin.command:
+        argv: "{{ _kvm_vm_plan.virt_install_cmd }}"
+      register: _kvm_vm_xml_cmd
+      changed_when: false
+      check_mode: false
+
+    - name: "Write generated libvirt domain XML for VM '{{ _kvm_vm_name }}'"
+      ansible.builtin.copy:
+        content: "{{ _kvm_vm_xml_cmd.stdout }}"
+        dest: "/etc/libvirt/homelab-vm-{{ _kvm_vm_name }}.xml"
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: "Define libvirt domain '{{ _kvm_vm_name }}'"
+      ansible.builtin.command:
+        argv:
+          - virsh
+          - define
+          - "/etc/libvirt/homelab-vm-{{ _kvm_vm_name }}.xml"
+      when: not ansible_check_mode
+      changed_when: true
+
+    - name: "Configure autostart for newly defined VM '{{ _kvm_vm_name }}'"
+      ansible.builtin.command:
+        argv:
+          - virsh
+          - autostart
+          - "{{ _kvm_vm_name }}"
+      when:
+        - _kvm_vm_spec.start_on_host_boot | bool
+        - not ansible_check_mode
+      changed_when: true
+
+    - name: "Start newly defined VM '{{ _kvm_vm_name }}'"
+      ansible.builtin.command:
+        argv:
+          - virsh
+          - start
+          - "{{ _kvm_vm_name }}"
+      when:
+        - kvm_vm_start | bool
+        - not ansible_check_mode
+      changed_when: true
+
+    - name: "Report provisioning summary for VM '{{ _kvm_vm_name }}'"
+      ansible.builtin.debug:
+        msg: >-
+          Provisioned VM '{{ _kvm_vm_name }}' (osinfo={{ _kvm_vm_plan.osinfo }},
+          nics=[{% for n in _kvm_vm_plan.nics %}{{ n.key }}:{{ n.network }}={{ (n.ip ~ '/' ~ n.prefix_length) if n.mode == 'static' else 'dhcp' }}{% if not loop.last %}, {% endif %}{% endfor %}],
+          disks={{ _kvm_vm_plan.disks | map(attribute='path') | list }},
+          pci=[{% for p in _kvm_vm_plan.pci %}{{ p.bdf }}({{ p.type }},format={{ p.format }}){% if not loop.last %}, {% endif %}{% endfor %}],
+          iso={{ _kvm_vm_plan.iso_path or 'none' }},
+          netcfg_iso={{ _kvm_vm_plan.netcfg_iso_path or 'none' }},
+          autostart={{ _kvm_vm_spec.start_on_host_boot }},
+          started={{ kvm_vm_start | bool }}).

@@ -187,6 +187,10 @@ all:
       hosts:
         
         DellPrecision7550:
+          nics:
+            nic01:
+              source: "lab01"
+              mac_address: "56:54:00:00:01:01"
           os:
             name: "Ubuntu"
             version: "26.04"
@@ -224,6 +228,8 @@ all:
             #path: /usr/share/OVMF/OVMF_CODE.fd            
           pci:
             device0: Samsung PM9A1
+            type: SSD
+            format: true
           nics:
             nic01:
               source: "lab01"
@@ -414,77 +420,3 @@ all:
                 DellPrecision7550:
                   allow_running_pods: true
                   bind_to_interface: "lab01"
-
-        k8s_main:
-          vars:
-            k8s_cluster: "main"
-            attached_networks: ["lab01"]
-            cni: "cilium"
-            deploys:
-              Keycloak:
-                postgresql:
-                  host: "lcllnxlabpsql01.quintellarosa.home"
-                  port: 5432
-                  sslmode: "prefer"
-                  database: "keycloak"
-                  user: "keycloak"
-              Backstage:
-                postgresql:
-                  host: "lcllnxlabpsql01.quintellarosa.home"
-                  port: 5432
-                  sslmode: "prefer"
-                  database: "backstage"
-                  user: "backstage"
-              AWX:
-                postgresql:
-                  host: "lcllnxlabpsql01.quintellarosa.home"
-                  port: 5432
-                  sslmode: "prefer"
-                  database: "awx"
-                  user: "awx"
-          children:
-            k8s_main_masters:
-              vars:
-                k8s_role: "master"
-              hosts:
-                LclLnxLabK8sM01:
-                  virtual: true
-                  allow_running_pods: false
-                LclLnxLabK8sM02:
-                  virtual: true
-                  allow_running_pods: false
-                LclLnxLabK8sM03:
-                  virtual: true
-                  allow_running_pods: false
-            k8s_main_workers:
-              vars:
-                k8s_role: "worker"
-              hosts:
-                LclLnxLabK8sW01:
-                  virtual: true
-                LclLnxLabK8sW02:
-                  virtual: true
-                LclLnxLabK8sW03:
-                  virtual: true
-        
-        k8s_aws:
-          vars:
-            k8s_cluster: "aws"
-            attached_networks: ["lab02"]
-            cni: "calico"
-            deploys:
-              GitLab:
-                postgresql:
-                  host: "lcllnxprdpsql01.quintellarosa.home"
-                  port: 5432
-                  sslmode: "prefer"
-                  database: "gitlabhq_production"
-                  user: "gitlab"
-          children:
-            k8s_aws_masters:
-              vars:
-                k8s_role: "master"
-              hosts:
-                AWSLnxPrdK8sM01:
-                  virtual: false
-                  allow_running_pods: true

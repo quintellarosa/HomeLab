@@ -1,11 +1,17 @@
 <network>
   <name>{{ _kvm_net_name }}</name>
+{% if (_kvm_cur_uuid | default('') | length) > 0 %}
+  <uuid>{{ _kvm_cur_uuid }}</uuid>
+{% endif %}
   <forward mode='nat'>
     <nat>
       <port start='1024' end='65535'/>
     </nat>
   </forward>
   <bridge name='{{ _kvm_net_name }}' stp='on' delay='0'/>
+{% if (_kvm_net_mac | default('') | length) > 0 %}
+  <mac address='{{ _kvm_net_mac }}'/>
+{% endif %}
   <ip address='{{ _kvm_net_cfg.gateway }}' netmask='{{ _kvm_net_cfg.netmask }}'>
 {% if (_kvm_net_cfg.dhcp.libvirt | default(false) | bool) and (_kvm_net_cfg.dhcp.pool.start | default('') | length > 0) and (_kvm_net_cfg.dhcp.pool.end | default('') | length > 0) %}
     <dhcp>

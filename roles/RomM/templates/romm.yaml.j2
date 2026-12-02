@@ -114,6 +114,7 @@ spec:
       labels:
         app: {{ romm_name }}
     spec:
+      enableServiceLinks: false
 {% if _romm_ca_cert_stat.stat.exists | default(false) %}
       initContainers:
         - name: build-ca-bundle
@@ -145,6 +146,8 @@ spec:
           env:
             - name: TZ
               value: "{{ romm_timezone }}"
+            - name: ROMM_PORT
+              value: "{{ romm_port }}"
             - name: ROMM_BASE_URL
               value: "https://{{ romm_hostname }}"
             - name: ROMM_DB_DRIVER
@@ -154,10 +157,10 @@ spec:
             - name: DISABLE_USERPASS_LOGIN
               value: "{{ 'true' if (romm_disable_userpass_login | bool) else 'false' }}"
 {% if _romm_ca_cert_stat.stat.exists | default(false) %}
-            - name: SSL_CERT_FILE
-              value: "/etc/romm-ca-bundle/ca-certificates.crt"
             - name: REQUESTS_CA_BUNDLE
-              value: "/etc/romm-ca-bundle/ca-certificates.crt"
+              value: "/etc/ssl/certs/ca-certificates.crt"
+            - name: CURL_CA_BUNDLE
+              value: "/etc/ssl/certs/ca-certificates.crt"
 {% endif %}
           volumeMounts:
             - name: library
@@ -176,7 +179,8 @@ spec:
               mountPath: /redis-data
 {% if _romm_ca_cert_stat.stat.exists | default(false) %}
             - name: ca-bundle
-              mountPath: /etc/romm-ca-bundle
+              mountPath: /etc/ssl/certs/ca-certificates.crt
+              subPath: ca-certificates.crt
               readOnly: true
 {% endif %}
           startupProbe:
