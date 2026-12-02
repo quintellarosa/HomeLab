@@ -6,11 +6,11 @@ This repository automates a personal HomeLab workstation (**Dell Precision 7550*
 
 ## Hard Constraints & Architectural Rules
 
-1. **NEVER modify `roles/PostgreSQL/` without asking the user first.**
-   - `roles/PostgreSQL/` must remain 100% generic (base PostgreSQL install, dynamic bridge/NIC discovery from `bind_to_interface` / `create_networks` / `attached_networks` / `default_ipv4`, systemd drop-in `wait-libvirt-nic.conf`).
+1. **NEVER modify `roles/Infrastructure/PostgreSQL/` without asking the user first.**
+   - `roles/Infrastructure/PostgreSQL/` must remain 100% generic (base PostgreSQL install, dynamic bridge/NIC discovery from `bind_to_interface` / `create_networks` / `attached_networks` / `default_ipv4`, systemd drop-in `wait-libvirt-nic.conf`).
    - All application-specific PostgreSQL tasks (roles, databases, extensions, `pg_hba.conf` pod CIDR rules, firewall rules, `ALTER SYSTEM` tuning) MUST live inside the respective application role (`AWX`, `GitLabCEOmnibus`, `Keycloak`, `Backstage`, `RomM`, etc.).
 2. **Inventory variables always prevail over role defaults (`deploys:` & object-like config).**
-   - All Kubernetes cluster workloads are declared under each cluster's `deploys:` dictionary in `inventory.yml` and dispatched dynamically by `roles/K8sDeploys/`.
+   - All Kubernetes cluster workloads are declared under each cluster's `deploys:` dictionary in `inventory.yml` and dispatched dynamically by `roles/Kubernetes/Deploys/`.
    - Each application role defines object-like defaults (`<app>_deploy_defaults`) recursively merged with `deploys.<App>` (`combine(..., recursive=True)`) so inventory values (`postgresql.host`, `postgresql.port`, `library.host_path`, etc.) always override role defaults.
    - Never assume applications share a single PostgreSQL server; every role works against either local or remote PostgreSQL.
 3. **Single encrypted Ansible Vault file (`vault/vault.yml`).**
@@ -18,7 +18,7 @@ This repository automates a personal HomeLab workstation (**Dell Precision 7550*
    - Do **not** introduce `group_vars/` or `host_vars/` directories for secrets.
 4. **Cross-distro Linux roles (`ansible.builtin.*` only).**
    - All Linux roles must support `Debian`, `RedHat`, and `Suse` OS families and use **only** `ansible.builtin.*` modules (no external Galaxy collection dependencies on Linux workstation roles).
-   - Windows roles (`WinSvrAD`, `WinSvrDNS`, `WinSvrDHCP`) may use `ansible.windows`, `community.windows`, and `microsoft.ad`.
+   - Windows Server roles (`ActiveDirectoryDomainServices`, `DNS`, `DHCP`) may use `ansible.windows`, `community.windows`, and `microsoft.ad`.
 5. **No hardcoded `virbr0`, `default`, or subnet assumptions.**
    - Derive domain from `all.vars.domain`, networks/subnets/DNS/ranges from `all.vars.networks.<name>` (`lab01`, `lab02`), hypervisor bridge creation from `create_networks`, K8s interface binding from `bind_to_interface` / `attached_networks`, and VM NIC bindings from `nics`.
 6. **Clean Kubernetes deployments.**
@@ -44,21 +44,30 @@ This repository automates a personal HomeLab workstation (**Dell Precision 7550*
   - `PostgreSQL` → `DellPrecision7550`, `LclLnxLabPSQL01`
   - `KubernetesClusters` → `Precision7550` (`k8s_local_master` → `DellPrecision7550`, `allow_running_pods: true`, `bind_to_interface: "lab01"`, `deploys: {AWX, GitLab, Keycloak, Backstage, ArgoCD, Crossplane, RomM}`), `k8s_main`, `k8s_aws`.
 
+### Roles Layout (`ansible.cfg` `roles_path`)
+Roles are grouped into category subdirectories resolved automatically via `roles_path` in `ansible.cfg` (playbooks and `Deploys` reference roles by their short name):
+- `roles/Workstation/`: `Bluetooth`, `EssentialTools`, `UbuntuGnomeCustomization`, `GoogleChrome`, `GoogleAntigravityIDE`, `Thunderbird`, `InSync`, `OpenLogi`
+- `roles/Virtualization/`: `KVM`, `UnattendedISOImage`, `VM`
+- `roles/Infrastructure/`: `NetworkValidation`, `Docker`, `PostgreSQL`, `SplitDNS`
+- `roles/Kubernetes/`: `Master`, `CNICilium`, `MetalLB`, `CertManager`, `StorageClass`, `Deploys`
+- `roles/KubernetesApps/`: `AWXOperator`, `AWX`, `GitLabCEOmnibus`, `Keycloak`, `Backstage`, `ArgoCD`, `Crossplane`, `RomM`
+- `roles/WindowsServer/`: `ActiveDirectoryDomainServices`, `DNS`, `DHCP`
+
 ### Playbooks
 - `playbooks/DellPrecision7550.yml` (`hosts: DellPrecision7550`, `become: true`) — run with:
   ```bash
   ansible-playbook playbooks/DellPrecision7550.yml -K --ask-vault-pass
   ```
-  Runs `NetworkValidation`, desktop roles (`Bluetooth`, `EssentialTools`, `UbuntuGnomeCustomization`, `GoogleChrome`, `GoogleAntigravityIDE`, `Thunderbird`, `InSync`, `OpenLogi`), `KVM` (creates bridges/networks listed in `create_networks`), `Docker`, `PostgreSQL`, K8s core (`K8sMasterInstall`, `K8sCNICilium`, `K8sMetalLB`, `K8sCertManager`, `K8sStorageClass`, `SplitDNS`), and `K8sDeploys` (dynamically invokes all workloads declared under `Precision7550.vars.deploys`).
-- `playbooks/LclWinLabDmnCtl.yml` (`hosts: localhost` for `NetworkValidation`, then `hosts: WindowsDomainServices` for `WinSvrAD`, `WinSvrDNS`, `WinSvrDHCP`) — run with:
+  Runs `NetworkValidation`, desktop roles (`Bluetooth`, `EssentialTools`, `UbuntuGnomeCustomization`, `GoogleChrome`, `GoogleAntigravityIDE`, `Thunderbird`, `InSync`, `OpenLogi`), `KVM` (creates bridges/networks listed in `create_networks`), `Docker`, `PostgreSQL`, K8s core (`Master`, `CNICilium`, `MetalLB`, `CertManager`, `StorageClass`, `SplitDNS`), and `Deploys` (dynamically invokes all workloads declared under `Precision7550.vars.deploys`).
+- `playbooks/LclWinLabDCtl01.yml` (`hosts: localhost` for `NetworkValidation`, then `hosts: WindowsDomainServices` for `ActiveDirectoryDomainServices`, `DNS`, `DHCP`) — run with:
   ```bash
-  ansible-playbook playbooks/LclWinLabDmnCtl.yml --ask-vault-pass
+  ansible-playbook playbooks/LclWinLabDCtl01.yml --ask-vault-pass
   ```
-- `playbooks/BuildISOs.yml` (`hosts: LibvirtHypervisors`, `become: true`) — runs `UnattendedOSInstallation` to bake unattended Windows, RHEL/Alma/Rocky/Fedora Kickstart, and Ubuntu Autoinstall ISOs in series:
+- `playbooks/BuildISOs.yml` (`hosts: LibvirtHypervisors`, `become: true`) — runs `UnattendedISOImage` to bake unattended Windows, RHEL/Alma/Rocky/Fedora Kickstart, and Ubuntu Autoinstall ISOs in series:
   ```bash
   ansible-playbook playbooks/BuildISOs.yml -K --ask-vault-pass
   ```
-- `playbooks/CreateVMs.yml` (`hosts: LibvirtHypervisors`, `become: true`) — runs `CreateKernel-basedVirtualMachine` to provision all VMs in `VirtualMachines` assigned to the hypervisor (or a specific VM via `-e kvm_vm_only=<VM>`):
+- `playbooks/CreateVMs.yml` (`hosts: LibvirtHypervisors`, `become: true`) — runs `VM` to provision all VMs in `VirtualMachines` assigned to the hypervisor (or a specific VM via `-e kvm_vm_only=<VM>`):
   ```bash
   ansible-playbook playbooks/CreateVMs.yml -K
   ```
@@ -73,7 +82,7 @@ This repository automates a personal HomeLab workstation (**Dell Precision 7550*
   - Avoid `-%}` on indented YAML templates (Ansible has `trim_blocks=True` and `-%}` eats leading spaces).
   - Never put literal `{{` or `}}` inside inline `python3 -c` scripts in Ansible tasks (Jinja2 will parse them).
   - Quote YAML strings containing `: ` (e.g., `NOPASSWD:ALL` in Ubuntu `late-commands`).
-- **Unattended ISO Baking (`UnattendedOSInstallation`)**:
+- **Unattended ISO Baking (`UnattendedISOImage`)**:
   - `xorriso -ls` exits `0` even on missing paths unless `-return_with SORRY 32` is passed.
   - `xorriso -as mkisofs` does not accept `-udf`; use `-iso-level 3 -J -joliet-long -relaxed-filenames` with `efisys_noprompt.bin`.
   - Windows Server 2025 Setup (`setuphost.exe`) throws `0x80070103 - 0x40031` if `Microsoft-Windows-PnpCustomizationsWinPE` or `qxldod` is used in WinPE; stage only `vioscsi`/`viostor`/`NetKVM` in `\$WinPEDriver$` (auto-scanned natively) and install `virtio-win-gt-x64.msi` post-boot.
@@ -92,5 +101,5 @@ This repository automates a personal HomeLab workstation (**Dell Precision 7550*
 
 Because playbooks load encrypted `vault/vault.yml`, validate edits safely without decrypting the vault:
 1. Validate YAML syntax, Jinja2 template rendering (`trim_blocks=True`), and inline Python AST (`ast.parse`) + absence of `{{`/`}}`.
-2. Confirm `roles/PostgreSQL/` contains no app-specific references.
+2. Confirm `roles/Infrastructure/PostgreSQL/` contains no app-specific references.
 3. Verify inventory with `ansible-inventory -i inventory.yml --graph` and test roles with temporary `--check` playbooks passing dummy `-e vault_*` values.

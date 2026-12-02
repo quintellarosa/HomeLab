@@ -17,4 +17,4 @@
     - ../vault/vault.yml
 
   roles:
-    - UnattendedOSInstallation
+    - UnattendedISOImage

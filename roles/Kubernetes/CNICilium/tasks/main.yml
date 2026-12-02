@@ -1,7 +1,7 @@
 ---
-- name: Skip K8sCNICilium when cluster CNI is not cilium
+- name: Skip CNICilium when cluster CNI is not cilium
   ansible.builtin.debug:
-    msg: "Skipping K8sCNICilium because cluster CNI is set to '{{ cni }}' (expected 'cilium')."
+    msg: "Skipping CNICilium because cluster CNI is set to '{{ cni }}' (expected 'cilium')."
   when: (cni | default('cilium') | lower) != 'cilium'
 
 - name: Install and configure Cilium CNI

@@ -19,4 +19,4 @@
   gather_facts: true
 
   roles:
-    - CreateKernel-basedVirtualMachine
+    - VM

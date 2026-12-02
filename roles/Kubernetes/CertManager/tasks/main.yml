@@ -1,9 +1,9 @@
 ---
-- name: Ensure OS family is supported by K8sCertManager role
+- name: Ensure OS family is supported by CertManager role
   ansible.builtin.assert:
     that:
       - ansible_facts['os_family'] in ['Debian', 'RedHat', 'Suse']
-    fail_msg: "Unsupported OS family '{{ ansible_facts['os_family'] }}' for K8sCertManager role (supported: Debian, RedHat, Suse)."
+    fail_msg: "Unsupported OS family '{{ ansible_facts['os_family'] }}' for CertManager role (supported: Debian, RedHat, Suse)."
 
 # ---------------------------------------------------------------------------
 # 1. Verify that this host is running a Kubernetes Master (control plane)
@@ -40,10 +40,10 @@
         and ((_cert_manager_master_running_cmd.stdout | default('') | trim | length) > 0)
       }}
 
-- name: Skip K8sCertManager role when target host does not have a running Kubernetes Master
+- name: Skip CertManager role when target host does not have a running Kubernetes Master
   ansible.builtin.debug:
     msg: >-
-      Skipping K8sCertManager role: no running Kubernetes Master (control plane) was detected on this host.
+      Skipping CertManager role: no running Kubernetes Master (control plane) was detected on this host.
   when: not (_cert_manager_has_running_master | bool)
 
 # ---------------------------------------------------------------------------

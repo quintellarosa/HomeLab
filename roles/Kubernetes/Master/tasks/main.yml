@@ -1,9 +1,9 @@
 ---
-- name: Ensure OS family is supported by K8sMasterInstall role
+- name: Ensure OS family is supported by Master role
   ansible.builtin.assert:
     that:
       - ansible_facts['os_family'] in ['Debian', 'RedHat', 'Suse']
-    fail_msg: "Unsupported OS family '{{ ansible_facts['os_family'] }}' for K8sMasterInstall role (supported: Debian, RedHat, Suse)."
+    fail_msg: "Unsupported OS family '{{ ansible_facts['os_family'] }}' for Master role (supported: Debian, RedHat, Suse)."
 
 # ---------------------------------------------------------------------------
 # 1. Disable swap (kubeadm requirement)
@@ -42,7 +42,7 @@
         group: root
         mode: "0644"
         content: |
-          # Managed by Ansible (K8sMasterInstall role) - disable zram swap for kubeadm
+          # Managed by Ansible (Master role) - disable zram swap for kubeadm
       when: _kubernetes_zram_defaults.stat.exists
 
 # ---------------------------------------------------------------------------

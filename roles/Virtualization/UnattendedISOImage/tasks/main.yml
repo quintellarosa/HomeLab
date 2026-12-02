@@ -1,9 +1,9 @@
 ---
-- name: Ensure OS family is supported by UnattendedOSInstallation role
+- name: Ensure OS family is supported by UnattendedISOImage role
   ansible.builtin.assert:
     that:
       - ansible_facts['os_family'] in ['Debian', 'RedHat', 'Suse']
-    fail_msg: "Unsupported OS family '{{ ansible_facts['os_family'] }}' for UnattendedOSInstallation role (supported: Debian, RedHat, Suse)."
+    fail_msg: "Unsupported OS family '{{ ansible_facts['os_family'] }}' for UnattendedISOImage role (supported: Debian, RedHat, Suse)."
 
 - name: Verify global 'iso_images' catalog is defined in inventory
   ansible.builtin.assert:

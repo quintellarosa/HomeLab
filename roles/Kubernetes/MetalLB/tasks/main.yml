@@ -1,9 +1,9 @@
 ---
-- name: Ensure OS family is supported by K8sMetalLB role
+- name: Ensure OS family is supported by MetalLB role
   ansible.builtin.assert:
     that:
       - ansible_facts['os_family'] in ['Debian', 'RedHat', 'Suse']
-    fail_msg: "Unsupported OS family '{{ ansible_facts['os_family'] }}' for K8sMetalLB role (supported: Debian, RedHat, Suse)."
+    fail_msg: "Unsupported OS family '{{ ansible_facts['os_family'] }}' for MetalLB role (supported: Debian, RedHat, Suse)."
 
 # ---------------------------------------------------------------------------
 # 1. Verify that this host is running a Kubernetes Master (control plane)
@@ -40,10 +40,10 @@
         and ((_metallb_master_running_cmd.stdout | default('') | trim | length) > 0)
       }}
 
-- name: Skip K8sMetalLB role when target host does not have a running Kubernetes Master
+- name: Skip MetalLB role when target host does not have a running Kubernetes Master
   ansible.builtin.debug:
     msg: >-
-      Skipping K8sMetalLB role: no running Kubernetes Master (control plane) was detected on this host.
+      Skipping MetalLB role: no running Kubernetes Master (control plane) was detected on this host.
   when: not (_metallb_has_running_master | bool)
 
 # ---------------------------------------------------------------------------

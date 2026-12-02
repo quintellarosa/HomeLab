@@ -1,9 +1,9 @@
 ---
-- name: Ensure OS family is supported by K8sStorageClass role
+- name: Ensure OS family is supported by StorageClass role
   ansible.builtin.assert:
     that:
       - ansible_facts['os_family'] in ['Debian', 'RedHat', 'Suse']
-    fail_msg: "Unsupported OS family '{{ ansible_facts['os_family'] }}' for K8sStorageClass role (supported: Debian, RedHat, Suse)."
+    fail_msg: "Unsupported OS family '{{ ansible_facts['os_family'] }}' for StorageClass role (supported: Debian, RedHat, Suse)."
 
 # ---------------------------------------------------------------------------
 # 1. Verify that this host is running a Kubernetes Master (control plane)
@@ -40,10 +40,10 @@
         and ((_storage_class_master_running_cmd.stdout | default('') | trim | length) > 0)
       }}
 
-- name: Skip K8sStorageClass role when target host does not have a running Kubernetes Master
+- name: Skip StorageClass role when target host does not have a running Kubernetes Master
   ansible.builtin.debug:
     msg: >-
-      Skipping K8sStorageClass role: no running Kubernetes Master (control plane) was detected on this host.
+      Skipping StorageClass role: no running Kubernetes Master (control plane) was detected on this host.
   when: not (_storage_class_has_running_master | bool)
 
 # ---------------------------------------------------------------------------

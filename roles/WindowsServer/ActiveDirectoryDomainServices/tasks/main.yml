@@ -1,10 +1,10 @@
 ---
-- name: Verify required domain is defined for WinSvrAD
+- name: Verify required domain is defined for ActiveDirectoryDomainServices
   ansible.builtin.assert:
     that:
       - win_ad_domain_name is defined
       - (win_ad_domain_name | length) > 0
-    fail_msg: "domain must be defined in inventory.yml before running WinSvrAD."
+    fail_msg: "domain must be defined in inventory.yml before running ActiveDirectoryDomainServices."
 
 - name: Ensure AD-Domain-Services Windows feature is installed
   ansible.windows.win_feature:
