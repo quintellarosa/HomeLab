@@ -277,14 +277,21 @@
 
                 mounted_blocks = set()
                 try:
-                    lsblk_out = subprocess.check_output(["lsblk", "-nrpo", "PKNAME,NAME,MOUNTPOINT"], text=True)
-                    for ln in lsblk_out.splitlines():
-                        parts = ln.split()
-                        if len(parts) >= 3 and parts[2]:
-                            mounted_blocks.add(os.path.basename(parts[0]))
-                            mounted_blocks.add(os.path.basename(parts[1]))
-                        elif len(parts) == 2 and parts[1].startswith("/"):
-                            mounted_blocks.add(os.path.basename(parts[0]))
+                    lsblk_data = json.loads(
+                        subprocess.check_output(["lsblk", "-J", "-o", "NAME,PKNAME,MOUNTPOINT"], text=True)
+                    )
+                    def _walk_lsblk(node, ancestors):
+                        nm = node.get("name") or ""
+                        chain = ancestors + ([nm] if nm else [])
+                        if node.get("mountpoint"):
+                            for dname in chain:
+                                mounted_blocks.add(dname)
+                            if node.get("pkname"):
+                                mounted_blocks.add(node["pkname"])
+                        for ch in node.get("children") or []:
+                            _walk_lsblk(ch, chain)
+                    for top in lsblk_data.get("blockdevices") or []:
+                        _walk_lsblk(top, [])
                 except Exception:
                     pass
 
@@ -378,12 +385,13 @@
 
                     pci_sys_dir = os.path.join("/sys/bus/pci/devices", bdf)
                     host_block_hits = []
-                    if os.path.isdir(pci_sys_dir):
-                        for root_d, dirs_d, _ in os.walk(pci_sys_dir):
-                            if os.path.basename(root_d) == "block":
-                                for bdev in dirs_d:
-                                    if bdev in mounted_blocks or any(mb.startswith(bdev) for mb in mounted_blocks):
-                                        host_block_hits.append(bdev)
+                    if os.path.isdir(pci_sys_dir) and os.path.isdir("/sys/block"):
+                        pci_real_prefix = os.path.realpath(pci_sys_dir) + os.sep
+                        for bdev in sorted(os.listdir("/sys/block")):
+                            real_blk = os.path.realpath(os.path.join("/sys/block", bdev))
+                            if real_blk.startswith(pci_real_prefix):
+                                if bdev in mounted_blocks or any(mb.startswith(bdev) for mb in mounted_blocks):
+                                    host_block_hits.append(bdev)
                     if host_block_hits:
                         errors.append(
                             f"SAFETY ABORT: PCI device '{query}' ({bdf}) hosts mounted OS block device(s) "
@@ -806,6 +814,7 @@
           - python3
           - -c
           - |
+            import json
             import os
             import shutil
             import subprocess
@@ -830,11 +839,13 @@
 
             def find_block_devs():
                 found = []
-                for root_d, dirs_d, _ in os.walk(pci_dir):
-                    if os.path.basename(root_d) == "block":
-                        for bdev in sorted(dirs_d):
-                            if os.path.exists(os.path.join("/sys/block", bdev)):
-                                found.append(bdev)
+                if not os.path.isdir("/sys/block"):
+                    return found
+                pci_real_prefix = os.path.realpath(pci_dir) + os.sep
+                for bdev in sorted(os.listdir("/sys/block")):
+                    real_blk = os.path.realpath(os.path.join("/sys/block", bdev))
+                    if real_blk.startswith(pci_real_prefix):
+                        found.append(bdev)
                 return found
 
             orig_driver = current_driver()
@@ -862,15 +873,22 @@
                     )
 
                 # Safety checks: refuse if any partition/device is mounted, swap, or held by LVM/mdraid/dm-crypt
-                lsblk_out = subprocess.check_output(["lsblk", "-nrpo", "PKNAME,NAME,MOUNTPOINT"], text=True)
+                lsblk_data = json.loads(
+                    subprocess.check_output(["lsblk", "-J", "-o", "NAME,PKNAME,MOUNTPOINT"], text=True)
+                )
                 mounted = set()
-                for ln in lsblk_out.splitlines():
-                    parts = ln.split()
-                    if len(parts) >= 3 and parts[2]:
-                        mounted.add(os.path.basename(parts[0]))
-                        mounted.add(os.path.basename(parts[1]))
-                    elif len(parts) == 2 and parts[1].startswith("/"):
-                        mounted.add(os.path.basename(parts[0]))
+                def _walk_lsblk(node, ancestors):
+                    nm = node.get("name") or ""
+                    chain = ancestors + ([nm] if nm else [])
+                    if node.get("mountpoint"):
+                        for dname in chain:
+                            mounted.add(dname)
+                        if node.get("pkname"):
+                            mounted.add(node["pkname"])
+                    for ch in node.get("children") or []:
+                        _walk_lsblk(ch, chain)
+                for top in lsblk_data.get("blockdevices") or []:
+                    _walk_lsblk(top, [])
 
                 swaps_txt = open("/proc/swaps", "r", encoding="utf-8").read() if os.path.exists("/proc/swaps") else ""
 

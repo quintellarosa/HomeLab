@@ -34,7 +34,7 @@ This repository automates a personal HomeLab workstation (**Dell Precision 7550*
 - `all.vars.networks`: multi-network dictionary:
   - `lab01`: `192.168.1.0/24` (`255.255.255.0`), gw `192.168.1.1`, DNS `192.168.1.2` / `8.8.8.8`, `dhcp.libvirt: false`, `dhcp.static` `.2–.100`, `dhcp.pool` `.101–.200`, `dhcp.load_balancers` `.240–.250`.
   - `lab02`: `192.168.2.0/24` (`255.255.255.0`), gw `192.168.2.1`, DNS `192.168.2.2` / `8.8.8.8`, `dhcp.libvirt: true`, `dhcp.pool` `.101–.200`, `dhcp.load_balancers` `.240–.250`.
-- `all.vars.iso_images`: unattended ISO catalog (`source_dir: /home/quintellarosa/Google Drive/Downloads`, `output_dir: /home/quintellarosa/ISO`, `virtio_win_url`, and per-OS `source_globs`, `label_regex`, optional `url`, `output`, `builder`).
+- `all.vars.iso_images`: unattended ISO catalog (`source_dir: /home/{{ target_user }}/Google Drive/Downloads`, `output_dir: /home/{{ target_user }}/ISO`, `virtio_win_url`, and per-OS `source_globs`, `label_regex`, optional `url`, `output`, `builder`).
 - `all.children`:
   - `PhysicalMachines` (`virtual: false`) → `DellPrecision7550`
   - `VirtualMachines` (`virtual: true`) → `LclWinLabDCtl01`, `LclLnxLabIPAM01`, `LclLnxLabPSQL01` (hardware specs + `nics:`)
@@ -42,7 +42,7 @@ This repository automates a personal HomeLab workstation (**Dell Precision 7550*
   - `LibvirtHypervisors` → `DellPrecision7550` (`create_networks: ["lab01"]`)
   - `WindowsDomainServices` → `LclWinLabDCtl01` (`ansible_host: "{{ networks[nics.nic01.source].dns.primary }}"`, SSH + PowerShell, `Administrator`, `~/.ssh/id_ed25519`)
   - `PostgreSQL` → `DellPrecision7550`, `LclLnxLabPSQL01`
-  - `KubernetesClusters` → `Precision7550` (`k8s_local_master` → `DellPrecision7550`, `allow_running_pods: true`, `bind_to_interface: "lab01"`, `deploys: {AWX, GitLab, Keycloak, Backstage, ArgoCD, RomM}`), `k8s_main`, `k8s_aws`.
+  - `KubernetesClusters` → `Precision7550` (`k8s_local_master` → `DellPrecision7550`, `allow_running_pods: true`, `bind_to_interface: "lab01"`, `deploys: {AWX, GitLab, Keycloak, Backstage, ArgoCD, Crossplane, RomM}`), `k8s_main`, `k8s_aws`.
 
 ### Playbooks
 - `playbooks/DellPrecision7550.yml` (`hosts: DellPrecision7550`, `become: true`) — run with:

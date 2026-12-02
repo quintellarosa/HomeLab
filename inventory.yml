@@ -7,6 +7,7 @@ all:
     ##################################################
 
     domain: "quintellarosa.home"
+    target_user: "{{ lookup('ansible.builtin.env', 'SUDO_USER') or lookup('ansible.builtin.env', 'USER') }}"
 
 
     ##################################################
@@ -53,8 +54,8 @@ all:
             end: "192.168.2.250"
 
     iso_images:
-      source_dir: "/home/quintellarosa/Google Drive/Downloads"
-      output_dir: "/home/quintellarosa/ISO"
+      source_dir: "/home/{{ target_user }}/Google Drive/Downloads"
+      output_dir: "/home/{{ target_user }}/ISO"
       virtio_win_url: "https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/virtio-win.iso"
       architecture:
         x86_64:
@@ -102,14 +103,14 @@ all:
                   - "*RedHat*10*.iso"
                   - "*rhel-10*-x86_64-dvd.iso"
                 label_regex: "^RHEL-10-.*"
-                output: "RHEL 10.3.iso"
+                output: "Red Hat Enterprise Linux 10.3.iso"
                 builder: "kickstart"
               "9":
                 source_globs:
                   - "*RedHat*9*.iso"
                   - "*rhel-9*-x86_64-dvd.iso"
                 label_regex: "^RHEL-9-.*"
-                output: "RHEL 9.9.iso"
+                output: "Red Hat Enterprise Linux 9.9.iso"
                 builder: "kickstart"
           AlmaLinux:
             Enterprise:
@@ -118,7 +119,7 @@ all:
                   - "*Alma*10*.iso"
                   - "*AlmaLinux-10*-x86_64-dvd.iso"
                 label_regex: "^AlmaLinux-10-.*"
-                output: "AlmaLinux 10.3.iso"
+                output: "Alma Linux 10.3.iso"
                 builder: "kickstart"
           RockyLinux:
             Enterprise:
@@ -402,6 +403,7 @@ all:
                   database: "backstage"
                   user: "backstage"
               ArgoCD: {}
+              Crossplane: {}
               RomM:
                 postgresql:
                   host: "{{ networks.lab01.gateway }}"
@@ -410,7 +412,7 @@ all:
                   database: "romm"
                   user: "romm"
                 library:
-                  host_path: "/home/quintellarosa/Google Drive/Games"
+                  host_path: "/home/{{ target_user }}/Google Drive/Games"
                   folder_structure: "B"
           children:
             k8s_local_master:

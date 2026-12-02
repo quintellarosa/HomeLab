@@ -1,0 +1,359 @@
+---
+- name: Ensure OS family is supported by Crossplane role
+  ansible.builtin.assert:
+    that:
+      - ansible_facts['os_family'] in ['Debian', 'RedHat', 'Suse']
+    fail_msg: "Unsupported OS family '{{ ansible_facts['os_family'] }}' for Crossplane role (supported: Debian, RedHat, Suse)."
+
+# ---------------------------------------------------------------------------
+# 1. Verify that this host is running a Kubernetes Master (control plane)
+# ---------------------------------------------------------------------------
+- name: Check Kubernetes master files on target host
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  loop:
+    - "{{ crossplane_kubeconfig }}"
+    - "{{ crossplane_apiserver_manifest }}"
+  register: _crossplane_master_files
+
+- name: Check if Kubernetes Master is running on this host
+  ansible.builtin.command:
+    cmd: >-
+      kubectl --kubeconfig {{ crossplane_kubeconfig }}
+      get nodes -l node-role.kubernetes.io/control-plane
+      --no-headers
+  register: _crossplane_master_running_cmd
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when:
+    - _crossplane_master_files.results[0].stat.exists
+    - _crossplane_master_files.results[1].stat.exists
+
+- name: Record whether target host has a running Kubernetes Master
+  ansible.builtin.set_fact:
+    _crossplane_has_running_master: >-
+      {{
+        (_crossplane_master_files.results[0].stat.exists | default(false))
+        and (_crossplane_master_files.results[1].stat.exists | default(false))
+        and (_crossplane_master_running_cmd.rc | default(1) == 0)
+        and ((_crossplane_master_running_cmd.stdout | default('') | trim | length) > 0)
+      }}
+
+- name: Skip Crossplane role when target host does not have a running Kubernetes Master
+  ansible.builtin.debug:
+    msg: >-
+      Skipping Crossplane role: no running Kubernetes Master (control plane) was detected on this host.
+  when: not (_crossplane_has_running_master | bool)
+
+# ---------------------------------------------------------------------------
+# 2. Install Helm / Crossplane CLI and deploy Crossplane via official Helm chart
+# ---------------------------------------------------------------------------
+- name: Deploy and configure Crossplane on Kubernetes Master
+  when: _crossplane_has_running_master | bool
+  block:
+    - name: Determine host architecture slug for Helm and Crossplane CLI
+      ansible.builtin.set_fact:
+        _crossplane_arch: >-
+          {{
+            {
+              'x86_64': 'amd64',
+              'amd64': 'amd64',
+              'aarch64': 'arm64',
+              'arm64': 'arm64',
+            }[ansible_facts['architecture']] | default('')
+          }}
+
+    - name: Ensure host architecture is supported by Crossplane role
+      ansible.builtin.assert:
+        that:
+          - _crossplane_arch in ['amd64', 'arm64']
+        fail_msg: "Unsupported architecture '{{ ansible_facts['architecture'] }}' for Crossplane (supported: x86_64/amd64, aarch64/arm64)."
+
+    - name: Ensure tar, gzip, and ca-certificates are installed
+      ansible.builtin.package:
+        name:
+          - ca-certificates
+          - tar
+          - gzip
+        state: present
+
+    # --- Helm binary (installed if missing) ---
+    - name: Check whether Helm CLI is already available
+      ansible.builtin.command:
+        cmd: "which helm"
+      register: _crossplane_helm_which
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Install Helm {{ crossplane_helm_version }} binary with SHA-256 verification
+      when: _crossplane_helm_which.rc != 0
+      block:
+        - name: Fetch Helm {{ crossplane_helm_version }} SHA-256 checksum
+          ansible.builtin.uri:
+            url: "https://get.helm.sh/helm-{{ crossplane_helm_version }}-linux-{{ _crossplane_arch }}.tar.gz.sha256sum"
+            return_content: true
+            status_code: 200
+          register: _crossplane_helm_sha_resp
+          check_mode: false
+
+        - name: Parse Helm SHA-256 checksum
+          ansible.builtin.set_fact:
+            _crossplane_helm_sha256: "{{ (_crossplane_helm_sha_resp.content | trim).split()[0] }}"
+
+        - name: Create temporary directory for Helm download
+          ansible.builtin.tempfile:
+            state: directory
+            prefix: helm-install-
+          register: _crossplane_helm_tmp
+
+        - name: Download Helm {{ crossplane_helm_version }} archive
+          ansible.builtin.get_url:
+            url: "https://get.helm.sh/helm-{{ crossplane_helm_version }}-linux-{{ _crossplane_arch }}.tar.gz"
+            dest: "{{ _crossplane_helm_tmp.path }}/helm.tar.gz"
+            checksum: "sha256:{{ _crossplane_helm_sha256 }}"
+            mode: "0644"
+          when: _crossplane_helm_tmp.path is defined
+
+        - name: Extract Helm binary to {{ crossplane_helm_bin_path }}
+          ansible.builtin.command:
+            argv:
+              - tar
+              - -xzf
+              - "{{ _crossplane_helm_tmp.path }}/helm.tar.gz"
+              - -C
+              - "{{ crossplane_helm_bin_path | dirname }}"
+              - --strip-components=1
+              - "linux-{{ _crossplane_arch }}/helm"
+          when:
+            - _crossplane_helm_tmp.path is defined
+            - not ansible_check_mode
+          changed_when: true
+
+        - name: Ensure Helm binary permissions
+          ansible.builtin.file:
+            path: "{{ crossplane_helm_bin_path }}"
+            owner: root
+            group: root
+            mode: "0755"
+          when: not ansible_check_mode
+      always:
+        - name: Clean up temporary Helm download directory
+          ansible.builtin.file:
+            path: "{{ _crossplane_helm_tmp.path }}"
+            state: absent
+          when:
+            - _crossplane_helm_tmp is defined
+            - _crossplane_helm_tmp.path is defined
+
+    - name: Resolve active Helm binary path
+      ansible.builtin.set_fact:
+        _crossplane_helm_bin: >-
+          {{
+            (_crossplane_helm_which.stdout | trim)
+            if (_crossplane_helm_which.rc == 0 and (_crossplane_helm_which.stdout | trim | length > 0))
+            else crossplane_helm_bin_path
+          }}
+
+    # --- Optional Crossplane CLI ---
+    - name: Check existing Crossplane CLI version
+      ansible.builtin.command:
+        cmd: "{{ crossplane_cli_bin_path }} version --client"
+      register: _crossplane_cli_ver
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      when: crossplane_install_cli | bool
+
+    - name: Install Crossplane CLI v{{ crossplane_version }}
+      ansible.builtin.get_url:
+        url: "https://releases.crossplane.io/stable/v{{ crossplane_version }}/bin/linux_{{ _crossplane_arch }}/crossplane"
+        dest: "{{ crossplane_cli_bin_path }}"
+        owner: root
+        group: root
+        mode: "0755"
+      when:
+        - crossplane_install_cli | bool
+        - not ansible_check_mode
+        - (_crossplane_cli_ver.rc | default(1) != 0) or (crossplane_version not in (_crossplane_cli_ver.stdout | default('')))
+
+    # --- Namespace, HomeLab CA ConfigMap, and rendered Helm values ---
+    - name: Ensure Crossplane manifest directory exists
+      ansible.builtin.file:
+        path: "{{ crossplane_manifest_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Check if HomeLab Private Root CA certificate exists on host
+      ansible.builtin.stat:
+        path: "{{ crossplane_ca_cert_file }}"
+      register: _crossplane_ca_cert_stat
+
+    - name: Check if Crossplane namespace '{{ crossplane_namespace }}' exists
+      ansible.builtin.command:
+        cmd: >-
+          kubectl --kubeconfig {{ crossplane_kubeconfig }}
+          get namespace {{ crossplane_namespace }}
+      register: _crossplane_ns_check
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Create Crossplane namespace '{{ crossplane_namespace }}'
+      ansible.builtin.command:
+        cmd: >-
+          kubectl --kubeconfig {{ crossplane_kubeconfig }}
+          create namespace {{ crossplane_namespace }}
+      when:
+        - _crossplane_ns_check.rc != 0
+        - not ansible_check_mode
+      changed_when: true
+
+    - name: Sync HomeLab Root CA ConfigMap into '{{ crossplane_namespace }}' for private registry trust
+      ansible.builtin.shell:
+        cmd: >-
+          kubectl --kubeconfig {{ crossplane_kubeconfig }}
+          -n {{ crossplane_namespace }}
+          create configmap {{ crossplane_ca_configmap_name }}
+          --from-file={{ crossplane_ca_configmap_key }}={{ crossplane_ca_cert_file }}
+          --dry-run=client -o yaml
+          | kubectl --kubeconfig {{ crossplane_kubeconfig }} apply -f -
+      when:
+        - _crossplane_ca_cert_stat.stat.exists | default(false)
+        - not ansible_check_mode
+      register: _crossplane_ca_cm_apply
+      changed_when: >-
+        ('created' in (_crossplane_ca_cm_apply.stdout | default('')))
+        or ('configured' in (_crossplane_ca_cm_apply.stdout | default('')))
+
+    - name: Render Crossplane Helm values file
+      ansible.builtin.template:
+        src: values.yaml.j2
+        dest: "{{ crossplane_values_file }}"
+        owner: root
+        group: root
+        mode: "0644"
+      register: _crossplane_values_rendered
+
+    # --- Helm chart repository & idempotent release install/upgrade ---
+    - name: Ensure Crossplane stable Helm repository is configured
+      ansible.builtin.command:
+        argv:
+          - "{{ _crossplane_helm_bin }}"
+          - repo
+          - add
+          - "{{ crossplane_chart_repo_name }}"
+          - "{{ crossplane_chart_repo_url }}"
+          - --force-update
+      when: not ansible_check_mode
+      changed_when: false
+
+    - name: Update Crossplane Helm repository index
+      ansible.builtin.command:
+        argv:
+          - "{{ _crossplane_helm_bin }}"
+          - repo
+          - update
+          - "{{ crossplane_chart_repo_name }}"
+      when: not ansible_check_mode
+      changed_when: false
+
+    - name: Check currently deployed Crossplane Helm release
+      ansible.builtin.command:
+        argv:
+          - "{{ _crossplane_helm_bin }}"
+          - --kubeconfig
+          - "{{ crossplane_kubeconfig }}"
+          - list
+          - -n
+          - "{{ crossplane_namespace }}"
+          - -f
+          - "^{{ crossplane_release_name }}$"
+          - -o
+          - json
+      register: _crossplane_helm_list
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      when: _crossplane_helm_which.rc == 0 or not ansible_check_mode
+
+    - name: Determine whether Crossplane Helm release must be installed or upgraded
+      ansible.builtin.set_fact:
+        _crossplane_installed_chart: >-
+          {{
+            (
+              (((_crossplane_helm_list.stdout | default('', true) | trim) or '[]') | from_json)
+              | first
+              | default({})
+            ).chart | default('')
+          }}
+        _crossplane_installed_status: >-
+          {{
+            (
+              (((_crossplane_helm_list.stdout | default('', true) | trim) or '[]') | from_json)
+              | first
+              | default({})
+            ).status | default('')
+          }}
+
+    - name: Install or upgrade Crossplane {{ crossplane_version }} via Helm
+      ansible.builtin.command:
+        argv:
+          - "{{ _crossplane_helm_bin }}"
+          - --kubeconfig
+          - "{{ crossplane_kubeconfig }}"
+          - upgrade
+          - --install
+          - "{{ crossplane_release_name }}"
+          - "{{ crossplane_chart_repo_name }}/crossplane"
+          - --namespace
+          - "{{ crossplane_namespace }}"
+          - --version
+          - "{{ crossplane_version }}"
+          - --values
+          - "{{ crossplane_values_file }}"
+          - --wait
+          - --timeout
+          - "{{ crossplane_wait_timeout }}"
+      when:
+        - not ansible_check_mode
+        - >-
+          (_crossplane_installed_status != 'deployed')
+          or (_crossplane_installed_chart != ('crossplane-' ~ crossplane_version))
+          or (_crossplane_values_rendered is changed)
+          or (_crossplane_ca_cm_apply is changed)
+      register: _crossplane_helm_upgrade
+      changed_when: true
+
+    - name: Wait for Crossplane controller deployment to become Ready
+      ansible.builtin.command:
+        cmd: >-
+          kubectl --kubeconfig {{ crossplane_kubeconfig }}
+          -n {{ crossplane_namespace }}
+          rollout status deployment/crossplane --timeout=300s
+      when: not ansible_check_mode
+      changed_when: false
+
+    - name: Wait for Crossplane RBAC manager deployment to become Ready
+      ansible.builtin.command:
+        cmd: >-
+          kubectl --kubeconfig {{ crossplane_kubeconfig }}
+          -n {{ crossplane_namespace }}
+          rollout status deployment/crossplane-rbac-manager --timeout=300s
+      when:
+        - crossplane_rbac_manager_deploy | bool
+        - not ansible_check_mode
+      changed_when: false
+
+    - name: Report Crossplane deployment summary
+      ansible.builtin.debug:
+        msg: >-
+          Crossplane {{ crossplane_version }} is active in namespace '{{ crossplane_namespace }}'
+          (release '{{ crossplane_release_name }}', replicas={{ crossplane_replicas }},
+          rbacManager={{ crossplane_rbac_manager_deploy }},
+          providers={{ crossplane_provider_packages | length }},
+          functions={{ crossplane_function_packages | length }}).
+      when: (_crossplane_helm_upgrade is changed) or (_crossplane_values_rendered is changed)

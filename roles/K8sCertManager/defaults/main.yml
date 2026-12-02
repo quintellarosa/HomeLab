@@ -14,7 +14,7 @@ cert_manager_kubeconfig: "/etc/kubernetes/admin.conf"
 cert_manager_apiserver_manifest: "/etc/kubernetes/manifests/kube-apiserver.yaml"
 
 # Private HomeLab Root CA & ClusterIssuer (follows global inventory 'domain')
-cert_manager_domain: "{{ domain | default('quintellarosa.home', true) }}"
+cert_manager_domain: "{{ domain }}"
 cert_manager_bootstrap_issuer_name: "homelab-selfsigned-bootstrap"
 cert_manager_ca_cert_name: "homelab-root-ca"
 cert_manager_ca_secret_name: "homelab-root-ca-secret"
