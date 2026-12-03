@@ -54,8 +54,8 @@ all:
             end: "192.168.2.250"
 
     iso_images:
-      source_dir: "/home/{{ target_user }}/Google Drive/Downloads"
-      output_dir: "/home/{{ target_user }}/ISO"
+      source_dir: "/home/{{ target_user }}/ISO/Attended"
+      output_dir: "/home/{{ target_user }}/ISO/Unattended"
       virtio_win_url: "https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/virtio-win.iso"
       architecture:
         x86_64:
@@ -209,7 +209,7 @@ all:
 
       hosts:
       
-        LclWinLabDCtl01:
+        DomainController:
           hypervisor: "DellPrecision7550"
           start_on_host_boot: true
           architecture:
@@ -230,7 +230,7 @@ all:
           pci:
             device0: Samsung PM9A1
             type: SSD
-            format: true
+            format: false
           nics:
             nic01:
               source: "lab01"
@@ -245,69 +245,69 @@ all:
             iso: "Windows Server 2025 Standard.iso"
 
 
-        LclLnxLabIPAM01:
-          hypervisor: "DellPrecision7550"
-          start_on_host_boot: true
-          architecture:
-            name: x86_64
-            alias: amd64
-          cpu:
-            sockets: 1
-            cores: 2
-            threads: 2
-          ram:
-            amount: 4096
-            unit: MiB
-            shared: false
-          chipset: q35
-          firmware: 
-            type: UEFI
-          disks:
-            disk01:
-              size: 20
-              unit: GiB
-          nics:
-            nic01:
-              source: "lab01"
-              device_model: virtio-net-pci
-              mac_address: "56:54:00:00:01:03"
-          os:
-            manufacturer: "RedHat"
-            name: "RedHat"
-            version: "10"
-            iso: "RHEL 10.3.iso"
+        # LclLnxLabIPAM01:
+        #   hypervisor: "DellPrecision7550"
+        #   start_on_host_boot: true
+        #   architecture:
+        #     name: x86_64
+        #     alias: amd64
+        #   cpu:
+        #     sockets: 1
+        #     cores: 2
+        #     threads: 2
+        #   ram:
+        #     amount: 4096
+        #     unit: MiB
+        #     shared: false
+        #   chipset: q35
+        #   firmware: 
+        #     type: UEFI
+        #   disks:
+        #     disk01:
+        #       size: 20
+        #       unit: GiB
+        #   nics:
+        #     nic01:
+        #       source: "lab01"
+        #       device_model: virtio-net-pci
+        #       mac_address: "56:54:00:00:01:03"
+        #   os:
+        #     manufacturer: "RedHat"
+        #     name: "RedHat"
+        #     version: "10"
+        #     iso: "RHEL 10.3.iso"
 
-        LclLnxLabPSQL01:
-          hypervisor: "DellPrecision7550"
-          start_on_host_boot: true
-          architecture:
-            name: x86_64
-            alias: amd64
-          cpu:
-            sockets: 1
-            cores: 2
-            threads: 2
-          ram:
-            amount: 4096
-            unit: MiB
-            shared: false
-          chipset: q35
-          firmware: 
-            type: UEFI
-          disks:
-            disk01:
-              size: 20
-              unit: GiB
-          nics:
-            nic01:
-              source: "lab01"
-              device_model: virtio-net-pci
-              mac_address: "56:54:00:00:01:15"
-          os:
-            manufacturer: "RedHat"
-            name: "RedHat"
-            version: "10"
-            iso: "RHEL 10.3.iso"
+        # LclLnxLabPSQL01:
+        #   hypervisor: "DellPrecision7550"
+        #   start_on_host_boot: true
+        #   architecture:
+        #     name: x86_64
+        #     alias: amd64
+        #   cpu:
+        #     sockets: 1
+        #     cores: 2
+        #     threads: 2
+        #   ram:
+        #     amount: 4096
+        #     unit: MiB
+        #     shared: false
+        #   chipset: q35
+        #   firmware: 
+        #     type: UEFI
+        #   disks:
+        #     disk01:
+        #       size: 20
+        #       unit: GiB
+        #   nics:
+        #     nic01:
+        #       source: "lab01"
+        #       device_model: virtio-net-pci
+        #       mac_address: "56:54:00:00:01:15"
+        #   os:
+        #     manufacturer: "RedHat"
+        #     name: "RedHat"
+        #     version: "10"
+        #     iso: "RHEL 10.3.iso"
 
 
 
@@ -353,7 +353,7 @@ all:
       
       hosts:
         
-        LclWinLabDCtl01:
+        DomainController:
           ansible_host: "{{ networks[nics.nic01.source].dns.primary }}"
 
 
