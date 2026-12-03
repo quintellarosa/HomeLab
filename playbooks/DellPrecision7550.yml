@@ -16,7 +16,6 @@
 
   roles:
     - NetworkValidation
-    - Bluetooth
     - EssentialTools
     - UbuntuGnomeCustomization
     - GoogleChrome

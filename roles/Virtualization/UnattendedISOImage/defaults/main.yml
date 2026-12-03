@@ -4,8 +4,8 @@ unattended_iso_owner: "{{ target_user | default(lookup('ansible.builtin.env', 'S
 unattended_iso_arch: "x86_64"
 
 # Source & output directories derived from global inventory 'iso_images'
-unattended_iso_source_dir: "{{ iso_images.source_dir | default('/home/' ~ unattended_iso_owner ~ '/Downloads') }}"
-unattended_iso_output_dir: "{{ iso_images.output_dir | default('/home/' ~ unattended_iso_owner ~ '/ISO') }}"
+unattended_iso_source_dir: "{{ iso_images.source_dir | default('/home/' ~ unattended_iso_owner ~ '/ISO/Attended') }}"
+unattended_iso_output_dir: "{{ iso_images.output_dir | default('/home/' ~ unattended_iso_owner ~ '/ISO/Unattended') }}"
 unattended_iso_work_dir: "/var/tmp/homelab-unattended-iso"
 
 # Public ISO auto-download (only downloads when URL is defined AND baked output does not already exist)

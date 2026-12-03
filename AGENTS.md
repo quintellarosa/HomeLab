@@ -1,6 +1,6 @@
 # HomeLab Ansible Repository — Agent Guidelines
 
-This repository automates a personal HomeLab workstation (**Dell Precision 7550** — Intel Xeon W-10855M, 12 vCPUs, 61 GiB RAM, 3 NVMe SSDs, running Ubuntu 26.04.1 LTS), unattended OS ISO baking, and KVM-hosted infrastructure including a **Windows Server 2025 Domain Controller** (`LclWinLabDCtl01`).
+This repository automates a personal HomeLab workstation (**Dell Precision 7550** — Intel Xeon W-10855M, 12 vCPUs, 61 GiB RAM, 3 NVMe SSDs, running Ubuntu 26.04.1 LTS), unattended OS ISO baking, and KVM-hosted infrastructure including a **Windows Server 2025 Domain Controller** (`DomainController`).
 
 ---
 
@@ -14,7 +14,7 @@ This repository automates a personal HomeLab workstation (**Dell Precision 7550*
    - Each application role defines object-like defaults (`<app>_deploy_defaults`) recursively merged with `deploys.<App>` (`combine(..., recursive=True)`) so inventory values (`postgresql.host`, `postgresql.port`, `library.host_path`, etc.) always override role defaults.
    - Never assume applications share a single PostgreSQL server; every role works against either local or remote PostgreSQL.
 3. **Single encrypted Ansible Vault file (`vault/vault.yml`).**
-   - All secrets live in `vault/vault.yml` (loaded via `vars_files: [../vault/vault.yml]` in playbooks) and must be documented with placeholder values in `vault/vault.yml.example`.
+   - All secrets live in `vault/vault.yml` (loaded via `vars_files: [../vault/vault.yml]` in playbooks) and must be documented with placeholder values in `vault/vaultExample.yml`.
    - Do **not** introduce `group_vars/` or `host_vars/` directories for secrets.
 4. **Cross-distro Linux roles (`ansible.builtin.*` only).**
    - All Linux roles must support `Debian`, `RedHat`, and `Suse` OS families and use **only** `ansible.builtin.*` modules (no external Galaxy collection dependencies on Linux workstation roles).
@@ -37,16 +37,16 @@ This repository automates a personal HomeLab workstation (**Dell Precision 7550*
 - `all.vars.iso_images`: unattended ISO catalog (`source_dir: /home/{{ target_user }}/Google Drive/Downloads`, `output_dir: /home/{{ target_user }}/ISO`, `virtio_win_url`, and per-OS `source_globs`, `label_regex`, optional `url`, `output`, `builder`).
 - `all.children`:
   - `PhysicalMachines` (`virtual: false`) → `DellPrecision7550`
-  - `VirtualMachines` (`virtual: true`) → `LclWinLabDCtl01`, `LclLnxLabIPAM01`, `LclLnxLabPSQL01` (hardware specs + `nics:`)
+  - `VirtualMachines` (`virtual: true`) → `DomainController`, `LclLnxLabIPAM01`, `LclLnxLabPSQL01` (hardware specs + `nics:`)
   - `UbuntuDesktops` / `FedoraWorkstations` → `DellPrecision7550` (`ansible_connection: local`, `ansible_become_exe` picks `sudo.ws` on Ubuntu 26.04)
   - `LibvirtHypervisors` → `DellPrecision7550` (`create_networks: ["lab01"]`)
-  - `WindowsDomainServices` → `LclWinLabDCtl01` (`ansible_host: "{{ networks[nics.nic01.source].dns.primary }}"`, SSH + PowerShell, `Administrator`, `~/.ssh/id_ed25519`)
+  - `WindowsDomainServices` → `DomainController` (`ansible_host: "{{ networks[nics.nic01.source].dns.primary }}"`, SSH + PowerShell, `Administrator`, `~/.ssh/id_ed25519`)
   - `PostgreSQL` → `DellPrecision7550`, `LclLnxLabPSQL01`
   - `KubernetesClusters` → `Precision7550` (`k8s_local_master` → `DellPrecision7550`, `allow_running_pods: true`, `bind_to_interface: "lab01"`, `deploys: {AWX, GitLab, Keycloak, Backstage, ArgoCD, Crossplane, RomM}`), `k8s_main`, `k8s_aws`.
 
 ### Roles Layout (`ansible.cfg` `roles_path`)
 Roles are grouped into category subdirectories resolved automatically via `roles_path` in `ansible.cfg` (playbooks and `Deploys` reference roles by their short name):
-- `roles/Workstation/`: `Bluetooth`, `EssentialTools`, `UbuntuGnomeCustomization`, `GoogleChrome`, `GoogleAntigravityIDE`, `Thunderbird`, `InSync`, `OpenLogi`
+- `roles/Workstation/`: `EssentialTools`, `UbuntuGnomeCustomization`, `GoogleChrome`, `GoogleAntigravityIDE`, `Thunderbird`, `InSync`, `OpenLogi`
 - `roles/Virtualization/`: `KVM`, `UnattendedISOImage`, `VM`
 - `roles/Infrastructure/`: `NetworkValidation`, `Docker`, `PostgreSQL`, `SplitDNS`
 - `roles/Kubernetes/`: `Master`, `CNICilium`, `MetalLB`, `CertManager`, `StorageClass`, `Deploys`
@@ -58,10 +58,10 @@ Roles are grouped into category subdirectories resolved automatically via `roles
   ```bash
   ansible-playbook playbooks/DellPrecision7550.yml -K --ask-vault-pass
   ```
-  Runs `NetworkValidation`, desktop roles (`Bluetooth`, `EssentialTools`, `UbuntuGnomeCustomization`, `GoogleChrome`, `GoogleAntigravityIDE`, `Thunderbird`, `InSync`, `OpenLogi`), `KVM` (creates bridges/networks listed in `create_networks`), `Docker`, `PostgreSQL`, K8s core (`Master`, `CNICilium`, `MetalLB`, `CertManager`, `StorageClass`, `SplitDNS`), and `Deploys` (dynamically invokes all workloads declared under `Precision7550.vars.deploys`).
-- `playbooks/LclWinLabDCtl01.yml` (`hosts: localhost` for `NetworkValidation`, then `hosts: WindowsDomainServices` for `ActiveDirectoryDomainServices`, `DNS`, `DHCP`) — run with:
+  Runs `NetworkValidation`, desktop roles (`EssentialTools`, `UbuntuGnomeCustomization`, `GoogleChrome`, `GoogleAntigravityIDE`, `Thunderbird`, `InSync`, `OpenLogi`), `KVM` (creates bridges/networks listed in `create_networks`), `Docker`, `PostgreSQL`, K8s core (`Master`, `CNICilium`, `MetalLB`, `CertManager`, `StorageClass`, `SplitDNS`), and `Deploys` (dynamically invokes all workloads declared under `Precision7550.vars.deploys`).
+- `playbooks/DomainController.yml` (`hosts: localhost` for `NetworkValidation`, then `hosts: WindowsDomainServices` for `ActiveDirectoryDomainServices`, `DNS`, `DHCP`) — run with:
   ```bash
-  ansible-playbook playbooks/LclWinLabDCtl01.yml --ask-vault-pass
+  ansible-playbook playbooks/DomainController.yml --ask-vault-pass
   ```
 - `playbooks/BuildISOs.yml` (`hosts: LibvirtHypervisors`, `become: true`) — runs `UnattendedISOImage` to bake unattended Windows, RHEL/Alma/Rocky/Fedora Kickstart, and Ubuntu Autoinstall ISOs in series:
   ```bash
