@@ -1,26 +1,5 @@
 ---
-# Serial builder for a single OS ISO entry (_iso_item)
-
-- name: "Download public source ISO for {{ _iso_item.output }}"
-  when:
-    - _iso_item.needs_download | bool
-    - not ansible_check_mode
-  block:
-    - name: Ensure target ISO folder exists before public download
-      ansible.builtin.file:
-        path: "{{ _iso_item.folder }}"
-        state: directory
-        owner: "{{ unattended_iso_owner }}"
-        group: "{{ unattended_iso_owner }}"
-        mode: "0755"
-
-    - name: "Download {{ _iso_item.download_url }}"
-      ansible.builtin.get_url:
-        url: "{{ _iso_item.download_url }}"
-        dest: "{{ _iso_item.source_path }}"
-        owner: "{{ unattended_iso_owner }}"
-        group: "{{ unattended_iso_owner }}"
-        mode: "0644"
+# Serial builder for a single OS ISO/IMG entry (_iso_item)
 
 - name: "Prepare staging directory for {{ _iso_item.output }}"
   ansible.builtin.set_fact:
@@ -96,6 +75,55 @@
         dest: "{{ _iso_stage_dir }}/nocloud/meta-data"
         mode: "0644"
 
+- name: "Render openSUSE AutoYaST profile for {{ _iso_item.output }}"
+  when:
+    - _iso_item.builder == 'autoyast'
+    - not ansible_check_mode
+  no_log: true
+  ansible.builtin.template:
+    src: opensuse-autoyast.xml.j2
+    dest: "{{ _iso_stage_dir }}/autoinst.xml"
+    mode: "0644"
+
+- name: "Render openSUSE Agama profile for {{ _iso_item.output }}"
+  when:
+    - _iso_item.builder == 'agama'
+    - not ansible_check_mode
+  no_log: true
+  ansible.builtin.template:
+    src: opensuse-agama.json.j2
+    dest: "{{ _iso_stage_dir }}/autoinst.json"
+    mode: "0644"
+
+- name: "Render VMware ESXi Kickstart file (KS.CFG) for {{ _iso_item.output }}"
+  when:
+    - _iso_item.builder == 'esxi'
+    - not ansible_check_mode
+  no_log: true
+  ansible.builtin.template:
+    src: esxi-ks.cfg.j2
+    dest: "{{ _iso_stage_dir }}/KS.CFG"
+    mode: "0644"
+
+- name: "Render OpenWRT first-boot uci-defaults and SSH key for {{ _iso_item.output }}"
+  when:
+    - _iso_item.builder == 'openwrt'
+    - not ansible_check_mode
+  no_log: true
+  block:
+    - name: Render OpenWRT 99-homelab-unattended uci-defaults script
+      ansible.builtin.template:
+        src: openwrt-uci-defaults.sh.j2
+        dest: "{{ _iso_stage_dir }}/99-homelab-unattended"
+        mode: "0755"
+
+    - name: Stage controller SSH public key for OpenWRT Dropbear
+      ansible.builtin.copy:
+        content: "{{ _unattended_iso_ssh_pubkey | trim }}\n"
+        dest: "{{ _iso_stage_dir }}/authorized_keys"
+        mode: "0600"
+      when: (_unattended_iso_ssh_pubkey | length) > 0
+
 - name: "Bake unattended ISO for {{ _iso_item.output }} (skip if already up to date)"
   when: not ansible_check_mode
   ansible.builtin.command:
@@ -103,6 +131,7 @@
       - python3
       - -c
       - |
+        import gzip
         import hashlib
         import json
         import os
@@ -134,11 +163,16 @@
 
         src_st = os.stat(src_iso)
         blkid_bin = shutil.which("blkid") or "/usr/sbin/blkid"
-        vol_label = subprocess.check_output(
-            [blkid_bin, "-o", "value", "-s", "LABEL", src_iso],
-            stderr=subprocess.DEVNULL,
-            text=True,
-        ).strip()
+        vol_label = ""
+        if src_iso.lower().endswith(".iso"):
+            try:
+                vol_label = subprocess.check_output(
+                    [blkid_bin, "-o", "value", "-s", "LABEL", src_iso],
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                ).strip()
+            except Exception:
+                vol_label = ""
 
         # Compute deterministic hash of all rendered answer files in stage_dir
         h = hashlib.sha256()
@@ -197,6 +231,7 @@
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
+            os.chmod(dest_file, 0o644)
 
         if builder == "kickstart":
             if not vol_label:
@@ -356,6 +391,169 @@
                     subprocess.call(["umount", mnt_src], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 shutil.rmtree(mnt_vio, ignore_errors=True)
                 shutil.rmtree(mnt_src, ignore_errors=True)
+
+        elif builder == "autoyast":
+            ay_arg = "autoyast=relurl://autoinst.xml"
+            xor_args = [
+                "xorriso",
+                "-indev", src_iso,
+                "-outdev", tmp_out,
+                "-boot_image", "any", "replay",
+                "-map", os.path.join(stage_dir, "autoinst.xml"), "/autoinst.xml",
+            ]
+            for grub_iso_path in ("/EFI/BOOT/grub.cfg", "/boot/x86_64/loader/grub.cfg", "/boot/grub2/grub.cfg"):
+                if xorriso_file_exists(src_iso, grub_iso_path):
+                    local_grub = os.path.join(stage_dir, grub_iso_path.strip("/").replace("/", "_"))
+                    xorriso_extract(src_iso, grub_iso_path, local_grub)
+                    with open(local_grub, "r", encoding="utf-8") as gf:
+                        text = gf.read()
+                    text = re.sub(r'(?m)^set default=.*$', 'set default="1"', text) if "Installation" in text and "Boot from Hard Disk" in text else re.sub(r'(?m)^set default=.*$', 'set default="0"', text)
+                    text = re.sub(r'(?m)^set timeout=.*$', 'set timeout=3', text)
+                    patched_lines = []
+                    patched_first = False
+                    for line in text.splitlines():
+                        if not patched_first and re.match(r'^\s*linux(efi)?\s+', line) and "rescue" not in line.lower() and "upgrade" not in line.lower():
+                            if "autoyast=" not in line:
+                                line = f"{line} {ay_arg}"
+                            patched_first = True
+                        patched_lines.append(line)
+                    with open(local_grub, "w", encoding="utf-8") as gf:
+                        gf.write("\n".join(patched_lines) + "\n")
+                    xor_args += ["-update", local_grub, grub_iso_path]
+
+            for iso_cfg_path in ("/boot/x86_64/loader/isolinux.cfg", "/isolinux/isolinux.cfg"):
+                if xorriso_file_exists(src_iso, iso_cfg_path):
+                    local_iso = os.path.join(stage_dir, iso_cfg_path.strip("/").replace("/", "_"))
+                    xorriso_extract(src_iso, iso_cfg_path, local_iso)
+                    with open(local_iso, "r", encoding="utf-8") as sf:
+                        text = sf.read()
+                    text = re.sub(r'(?m)^timeout\s+\d+', 'timeout 30', text)
+                    text = re.sub(r'(?m)^default\s+harddisk\b', 'default linux', text)
+                    lines = []
+                    in_linux = False
+                    patched_append = False
+                    for line in text.splitlines():
+                        if re.match(r'^\s*label\s+(linux|install)\b', line, re.IGNORECASE):
+                            in_linux = True
+                        elif re.match(r'^\s*label\s+', line, re.IGNORECASE):
+                            in_linux = False
+                        if in_linux and not patched_append and re.match(r'^\s*append\s+', line):
+                            if "autoyast=" not in line:
+                                line = f"{line} {ay_arg}"
+                            patched_append = True
+                        lines.append(line)
+                    with open(local_iso, "w", encoding="utf-8") as sf:
+                        sf.write("\n".join(lines) + "\n")
+                    xor_args += ["-update", local_iso, iso_cfg_path]
+
+            run(xor_args)
+
+        elif builder == "agama":
+            # Agama natively auto-discovers /autoinst.json on the root of the installation medium
+            xor_args = [
+                "xorriso",
+                "-indev", src_iso,
+                "-outdev", tmp_out,
+                "-boot_image", "any", "replay",
+                "-map", os.path.join(stage_dir, "autoinst.json"), "/autoinst.json",
+            ]
+            for grub_iso_path in ("/EFI/BOOT/grub.cfg", "/boot/grub2/grub.cfg", "/boot/x86_64/loader/grub.cfg"):
+                if xorriso_file_exists(src_iso, grub_iso_path):
+                    local_grub = os.path.join(stage_dir, grub_iso_path.strip("/").replace("/", "_"))
+                    xorriso_extract(src_iso, grub_iso_path, local_grub)
+                    with open(local_grub, "r", encoding="utf-8") as gf:
+                        text = gf.read()
+                    text = re.sub(r'(?m)^set timeout=.*$', 'set timeout=3', text)
+                    with open(local_grub, "w", encoding="utf-8") as gf:
+                        gf.write(text)
+                    xor_args += ["-update", local_grub, grub_iso_path]
+
+            run(xor_args)
+
+        elif builder == "esxi":
+            xor_args = [
+                "xorriso",
+                "-indev", src_iso,
+                "-outdev", tmp_out,
+                "-boot_image", "any", "replay",
+                "-map", os.path.join(stage_dir, "KS.CFG"), "/KS.CFG",
+            ]
+            boot_cfgs_patched = 0
+            for boot_cfg_path in ("/BOOT.CFG", "/boot.cfg", "/EFI/BOOT/BOOT.CFG", "/efi/boot/boot.cfg"):
+                if xorriso_file_exists(src_iso, boot_cfg_path):
+                    local_bcfg = os.path.join(stage_dir, boot_cfg_path.strip("/").replace("/", "_"))
+                    xorriso_extract(src_iso, boot_cfg_path, local_bcfg)
+                    with open(local_bcfg, "r", encoding="utf-8") as bf:
+                        text = bf.read()
+                    text = re.sub(r'(?m)^timeout=.*$', 'timeout=3', text)
+                    if re.search(r'(?m)^kernelopt=', text):
+                        def _add_ks(m):
+                            line = m.group(0)
+                            if "ks=" not in line:
+                                return f"{line} ks=cdrom:/KS.CFG"
+                            return line
+                        text = re.sub(r'(?m)^kernelopt=.*$', _add_ks, text)
+                    else:
+                        text = text.rstrip("\n") + "\nkernelopt=runweasel cdromBoot ks=cdrom:/KS.CFG\n"
+                    with open(local_bcfg, "w", encoding="utf-8") as bf:
+                        bf.write(text)
+                    xor_args += ["-update", local_bcfg, boot_cfg_path]
+                    boot_cfgs_patched += 1
+
+            if boot_cfgs_patched == 0:
+                raise SystemExit(f"Could not find BOOT.CFG inside ESXi ISO '{src_iso}'")
+            run(xor_args)
+
+        elif builder == "openwrt":
+            if src_iso.lower().endswith(".img.gz"):
+                with gzip.open(src_iso, "rb") as gz_in, open(tmp_out, "wb") as raw_out:
+                    shutil.copyfileobj(gz_in, raw_out)
+            else:
+                shutil.copy2(src_iso, tmp_out)
+
+            # Discover rootfs ext4 partition byte offset from GPT/MBR table via sfdisk -J
+            sfdisk_bin = shutil.which("sfdisk") or "/usr/sbin/sfdisk"
+            pt_json = json.loads(
+                subprocess.check_output([sfdisk_bin, "-J", tmp_out], text=True)
+            )
+            pt = pt_json.get("partitiontable") or {}
+            sec_size = int(pt.get("sectorsize") or 512)
+            parts = pt.get("partitions") or []
+            # Pick largest non-BIOS-boot partition (OpenWRT combined-efi partition 2 is ext4 rootfs)
+            bios_boot_guid = "21686148-6449-6E6F-744E-656564454649"
+            candidates = [
+                p for p in parts
+                if str(p.get("type", "")).upper() != bios_boot_guid
+            ]
+            if not candidates:
+                raise SystemExit(f"Could not find rootfs partition in OpenWRT image '{src_iso}'")
+            candidates.sort(key=lambda p: int(p.get("size", 0)), reverse=True)
+            rootfs_part = candidates[0]
+            offset_bytes = int(rootfs_part["start"]) * sec_size
+
+            mnt_owrt = tempfile.mkdtemp(prefix="homelab-openwrt-")
+            mounted = False
+            try:
+                run(["mount", "-o", f"loop,offset={offset_bytes}", tmp_out, mnt_owrt])
+                mounted = True
+                uci_dir = os.path.join(mnt_owrt, "etc", "uci-defaults")
+                os.makedirs(uci_dir, exist_ok=True)
+                uci_dest = os.path.join(uci_dir, "99-homelab-unattended")
+                shutil.copy2(os.path.join(stage_dir, "99-homelab-unattended"), uci_dest)
+                os.chmod(uci_dest, 0o755)
+
+                auth_src = os.path.join(stage_dir, "authorized_keys")
+                if os.path.isfile(auth_src):
+                    db_dir = os.path.join(mnt_owrt, "etc", "dropbear")
+                    os.makedirs(db_dir, exist_ok=True)
+                    auth_dest = os.path.join(db_dir, "authorized_keys")
+                    shutil.copy2(auth_src, auth_dest)
+                    os.chmod(auth_dest, 0o600)
+                subprocess.call(["sync"])
+            finally:
+                if mounted:
+                    subprocess.call(["umount", mnt_owrt], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                shutil.rmtree(mnt_owrt, ignore_errors=True)
         else:
             raise SystemExit(f"Unsupported ISO builder '{builder}' for {out_iso}")
 
@@ -380,7 +578,7 @@
       - "{{ unattended_iso_owner }}"
       - "{{ force | bool | string }}"
       - "{{ unattended_iso_include_virtio | string }}"
-      - "{{ unattended_iso_virtio_cache_file }}"
+      - "{{ _unattended_iso_virtio_active_file | default(unattended_iso_virtio_cache_file) }}"
       - "{{ _iso_item.virtio_os_dir }}"
   register: _iso_bake_result
   changed_when: "'CHANGED' in _iso_bake_result.stdout"

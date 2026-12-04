@@ -1,7 +1,8 @@
 ---
-# Build unattended OS ISO images inside <base_dir>/<Manufacturer>/<Product>/<Family>/<Version>/<Architecture>/
+# Auto-discover and build unattended OS images inside <base_dir>/<Manufacturer>/<Product>/<Family>/<Version>/<Architecture>/
+# Supported OS builders auto-detected from image contents: Windows, Kickstart, Ubuntu Autoinstall, openSUSE (AutoYaST/Agama), ESXi 8/9, OpenWRT
 #
-# Build all missing unattended ISOs across all folders:
+# Build all folders missing an '* - unattended.{iso,img}':
 #   ansible-playbook playbooks/BuildISOs.yml -K --ask-vault-pass
 #
 # Filter by any combination of manufacturer, product, family, version, architecture, edition (omit or '*' = all):
@@ -9,8 +10,10 @@
 #   ansible-playbook playbooks/BuildISOs.yml -K --ask-vault-pass -e 'product="Red Hat Enterprise Linux"'
 #   ansible-playbook playbooks/BuildISOs.yml -K --ask-vault-pass -e 'product="Windows"' -e 'family="Server"'
 #   ansible-playbook playbooks/BuildISOs.yml -K --ask-vault-pass -e 'product="Windows"' -e 'family="Server"' -e 'edition="Standard"'
+#   ansible-playbook playbooks/BuildISOs.yml -K --ask-vault-pass -e 'family="ESXi"'
+#   ansible-playbook playbooks/BuildISOs.yml -K --ask-vault-pass -e 'manufacturer="OpenWRT"'
 #
-# Force overwrite even if an unattended ISO already exists in that folder:
+# Force overwrite even if an unattended image already exists in that folder:
 #   ansible-playbook playbooks/BuildISOs.yml -K --ask-vault-pass -e 'force=true'
 - name: Build unattended OS ISO images
   hosts: LibvirtHypervisors

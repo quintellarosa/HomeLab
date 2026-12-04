@@ -1,0 +1,108 @@
+<?xml version="1.0"?>
+<!DOCTYPE profile>
+<!-- Managed by Ansible (UnattendedISOImage role) - openSUSE AutoYaST ({{ _iso_item.output }}) -->
+<profile xmlns="http://www.suse.com/1.0/yast2ns" xmlns:config="http://www.suse.com/1.0/configns">
+  <general>
+    <mode>
+      <confirm config:type="boolean">false</confirm>
+      <final_reboot config:type="boolean">true</final_reboot>
+    </mode>
+  </general>
+  <keyboard>
+    <keymap>{{ unattended_iso_keyboard_layout }}</keymap>
+  </keyboard>
+  <language>
+    <language>{{ unattended_iso_locale.split('.')[0] }}</language>
+    <languages>{{ unattended_iso_locale.split('.')[0] }}</languages>
+  </language>
+  <timezone>
+    <hwclock>UTC</hwclock>
+    <timezone>{{ unattended_iso_timezone }}</timezone>
+  </timezone>
+  <networking>
+    <keep_install_network config:type="boolean">true</keep_install_network>
+    <managed config:type="boolean">true</managed>
+  </networking>
+  <partitioning config:type="list">
+    <drive>
+      <initialize config:type="boolean">true</initialize>
+      <use>all</use>
+    </drive>
+  </partitioning>
+  <software>
+    <install_recommended config:type="boolean">true</install_recommended>
+    <packages config:type="list">
+      <package>openssh</package>
+      <package>sudo</package>
+      <package>python3</package>
+      <package>qemu-guest-agent</package>
+      <package>curl</package>
+    </packages>
+  </software>
+  <services-manager>
+    <services>
+      <enable config:type="list">
+        <service>sshd</service>
+        <service>qemu-guest-agent</service>
+      </enable>
+    </services>
+  </services-manager>
+  <firewall>
+    <enable_firewall config:type="boolean">true</enable_firewall>
+    <zones config:type="list">
+      <zone>
+        <name>public</name>
+        <services config:type="list">
+          <service>ssh</service>
+        </services>
+      </zone>
+    </zones>
+  </firewall>
+  <users config:type="list">
+    <user>
+      <username>root</username>
+      <user_password>{{ _unattended_iso_linux_pw_hash }}</user_password>
+      <encrypted config:type="boolean">true</encrypted>
+{% if _unattended_iso_ssh_pubkey | length > 0 %}
+      <authorized_keys config:type="list">
+        <listentry>{{ _unattended_iso_ssh_pubkey | trim }}</listentry>
+      </authorized_keys>
+{% endif %}
+    </user>
+    <user>
+      <username>{{ unattended_iso_linux_user }}</username>
+      <fullname>{{ unattended_iso_linux_user }}</fullname>
+      <user_password>{{ _unattended_iso_linux_pw_hash }}</user_password>
+      <encrypted config:type="boolean">true</encrypted>
+      <groups>wheel</groups>
+{% if _unattended_iso_ssh_pubkey | length > 0 %}
+      <authorized_keys config:type="list">
+        <listentry>{{ _unattended_iso_ssh_pubkey | trim }}</listentry>
+      </authorized_keys>
+{% endif %}
+    </user>
+  </users>
+  <scripts>
+    <post-scripts config:type="list">
+      <script>
+        <filename>homelab-post.sh</filename>
+        <interpreter>shell</interpreter>
+        <source><![CDATA[#!/bin/sh
+set -e
+printf "%s ALL=(ALL) NOPASSWD:ALL\n" "{{ unattended_iso_linux_user }}" > /etc/sudoers.d/90-{{ unattended_iso_linux_user }}
+chmod 0440 /etc/sudoers.d/90-{{ unattended_iso_linux_user }}
+
+CFG_DEV="$(blkid -L HOMELABCFG 2>/dev/null || true)"
+if [ -n "$CFG_DEV" ]; then
+  mkdir -p /mnt/homelabcfg
+  if mount -o ro "$CFG_DEV" /mnt/homelabcfg; then
+    [ -f /mnt/homelabcfg/apply-network.sh ] && /bin/sh /mnt/homelabcfg/apply-network.sh || true
+    umount /mnt/homelabcfg || true
+  fi
+  rmdir /mnt/homelabcfg 2>/dev/null || true
+fi
+]]></source>
+      </script>
+    </post-scripts>
+  </scripts>
+</profile>

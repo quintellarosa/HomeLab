@@ -1,5 +1,8 @@
 ---
-# Unattended OS ISO Builder (Windows, RedHat/Alma/Rocky/Fedora Kickstart, Ubuntu Autoinstall)
+# Unattended OS ISO/IMG Builder (Full Filesystem Auto-Discovery)
+# Supported builders auto-detected from image contents:
+#   Windows (install.wim/esd), Kickstart (RHEL/Alma/Rocky/Fedora/Oracle/CentOS),
+#   Ubuntu Autoinstall (Subiquity), openSUSE (AutoYaST & Agama), VMware ESXi 8/9, OpenWRT (.img/.img.gz)
 unattended_iso_owner: "{{ target_user | default(lookup('ansible.builtin.env', 'SUDO_USER') or lookup('ansible.builtin.env', 'USER'), true) }}"
 
 # Root ISO directory organized as:
@@ -7,7 +10,7 @@ unattended_iso_owner: "{{ target_user | default(lookup('ansible.builtin.env', 'S
 unattended_iso_base_dir: "{{ iso_images.base_dir | default('/home/' ~ unattended_iso_owner ~ '/ISO') }}"
 unattended_iso_work_dir: "/var/tmp/homelab-unattended-iso"
 
-# Overwrite existing '* - unattended.iso' images even when one already exists in the folder
+# Overwrite existing '* - unattended.{iso,img}' images even when one already exists in the folder
 force: false
 
 # Hierarchical filters: omit or set to '*' to process all matching images (case-insensitive)
@@ -18,15 +21,12 @@ version: "*"
 architecture: "*"
 edition: "*"
 
-# Public ISO auto-download (downloads source ISO into the entry's folder when URL is defined and no source ISO exists)
-unattended_iso_auto_download: true
-
-# VirtIO Windows driver ISO (auto-downloaded and cached at <base_dir>/Microsoft/Windows/virtio-win.iso)
+# VirtIO Windows driver ISO (auto-downloaded and cached inside <base_dir>/Microsoft/Windows/virtio-win.iso)
 unattended_iso_include_virtio: true
-unattended_iso_virtio_url: "{{ iso_images.catalog.Microsoft.Windows.virtio_win_url | default('https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/virtio-win.iso') }}"
-unattended_iso_virtio_cache_file: "{{ unattended_iso_base_dir }}/{{ iso_images.catalog.Microsoft.Windows.virtio_win_path | default('Microsoft/Windows/virtio-win.iso') }}"
+unattended_iso_virtio_url: "https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/virtio-win.iso"
+unattended_iso_virtio_cache_file: "{{ unattended_iso_base_dir }}/Microsoft/Windows/virtio-win.iso"
 
-# Shared baseline guest settings baked into unattended ISOs
+# Shared baseline guest settings baked into unattended images
 unattended_iso_linux_user: "{{ unattended_iso_owner }}"
 unattended_iso_linux_password: "{{ vault_vm_linux_password | default('') }}"
 unattended_iso_windows_admin_password: "{{ vault_vm_windows_admin_password | default('') }}"

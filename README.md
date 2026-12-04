@@ -79,7 +79,7 @@ ansible-playbook playbooks/RunRole.yml -K --ask-vault-pass -e "target_hosts=Ubun
 | `domain` | Internal DNS and Active Directory domain name (e.g., `quintellarosa.home`). |
 | `target_user` | Resolves the Linux target user: pass `target_user` in AWX Inventory/Extra Vars (falls back to `ansible_user` from AWX Machine Credential, then local `SUDO_USER` / `USER` on CLI). |
 | `networks` | Multi-network catalog (`lab01`, `lab02`, etc.) defining subnets, gateways, DNS servers, and DHCP/LoadBalancer IP ranges. |
-| `iso_images` | Hierarchical ISO catalog (`base_dir` and `catalog:` organized as `Manufacturer → Product → Family → Version → Architecture`, with `virtio_win_url` & `virtio_win_path` under `catalog.Microsoft.Windows`) scanned in-place by `UnattendedISOImage` and `VM`. |
+| `iso_images` | Defines `base_dir` (`/home/{{ target_user }}/ISO`) — the root directory auto-discovered in place by `UnattendedISOImage` and `VM` without needing a manual OS catalog. |
 
 ### 2. Host Groups (`all.children`)
 
@@ -220,6 +220,104 @@ all:
 3. **`SplitDNS`** configures host `systemd-resolved` and Kubernetes CoreDNS to forward `~<domain>` queries to `networks.<iface>.dns.primary`.
 4. **`Master`**, **`CNICilium`**, **`MetalLB`**, and **`PostgreSQL`** bind to the network named in `bind_to_interface` / `attached_networks` / `create_networks`, and `MetalLB` automatically assigns its IP pool from `dhcp.load_balancers`.
 5. **`DNS`** and **`DHCP`** (on Windows Server) build the authoritative forward/reverse zones, wildcard ingress A record (`dhcp.load_balancers.start`), and DHCP scope (`dhcp.pool`, router `gateway`, DNS `dns.primary`).
+
+---
+
+## How to Use the ISO Images Structure & `UnattendedISOImage` Role
+
+The `UnattendedISOImage` role is **100% filesystem auto-discovered** — you never have to register individual OSes or versions in `inventory.yml`. Only the root directory path is required under `all.vars` in [`inventory.yml`](inventory.yml):
+
+```yaml
+all:
+  vars:
+    iso_images:
+      base_dir: "/home/{{ target_user }}/ISO"
+```
+
+### Required 5-Level Folder Structure
+
+Download your source OS images manually into a 5-level hierarchy under `iso_images.base_dir`:
+
+```text
+<base_dir>/
+└── <Manufacturer>/
+    └── <Product>/
+        └── <Family>/
+            └── <Version>/
+                └── <Architecture>/
+                    ├── <original downloaded source image>.iso   (or .img / .img.gz for OpenWRT)
+                    └── <Product> <Family> <Version> [<Edition>] <Architecture> - unattended.iso
+```
+
+#### Concrete Layout Example
+
+```text
+~/ISO/
+├── Microsoft/
+│   └── Windows/
+│       ├── virtio-win.iso                      # Auto-downloaded here (or drop virtio.iso / virtio-win.iso manually)
+│       ├── Server/2025/x86/
+│       │   ├── 26100...SERVER_EVAL_x64FRE_en-us.iso
+│       │   ├── Windows Server 2025 Standard x86 - unattended.iso
+│       │   └── Windows Server 2025 Datacenter x86 - unattended.iso
+│       └── Desktop/11/x86/
+│           ├── Win11_24H2_English_x64.iso
+│           └── Windows Desktop 11 Pro x86 - unattended.iso
+├── Red Hat/
+│   ├── Enterprise Linux/Server/10/x86/
+│   │   └── Red Hat Enterprise Linux 10.3 x86 - unattended.iso
+│   └── Fedora/Server/45/x86/
+├── AlmaLinux.org/Alma Linux/Server/10/x86_64/
+├── Canonical/Ubuntu/Server/26/x86/
+│   ├── ubuntu-26.04.1-live-server-amd64.iso
+│   └── Ubuntu Server 26.04 x86 - unattended.iso
+├── SUSE/openSUSE/
+│   ├── Leap/15/x86/                            # Auto-detected as AutoYaST
+│   ├── Leap/16/x86/                            # Auto-detected as Agama
+│   └── Tumbleweed/Rolling/x86/                 # Auto-detected as Agama
+├── Broadcom/vSphere/ESXi/8/x86/
+│   ├── VMware VMvisor Installer - 8.0U3.iso
+│   └── VMware ESXi 8.0U3 x86 - unattended.iso
+└── OpenWRT/OpenWRT/Router/25/x86/
+    ├── openwrt-25.12.5-x86-64-generic-ext4-combined-efi.img
+    └── OpenWRT Router 25.12.5 x86 - unattended.img
+```
+
+### How Auto-Discovery Works
+
+- **Automatic builder detection**: Each source file's contents are inspected to choose the right builder (`windows`, `kickstart`, `autoinstall`, `autoyast`, `agama`, `esxi`, or `openwrt`) automatically.
+- **In-place build detection**: If a folder already contains a matching `* - unattended.{iso,img}`, it is skipped unless `force=true` is passed (which rebuilds and overwrites it).
+- **Windows editions & VirtIO**: Multi-edition Windows ISOs have their `install.wim`/`install.esd` XML metadata inspected automatically, defaulting to `Standard` + `Datacenter` (Desktop Experience) for Windows Server and `Pro` for Windows Desktop (filterable via `edition`). VirtIO drivers are cached in `<base_dir>/Microsoft/Windows/virtio-win.iso` (existing `virtio-win.iso` or `virtio.iso` files there are reused automatically).
+- **Human-managed downloads**: OS source ISOs/IMGs are downloaded by you into the target folder; the role never downloads OS ISOs from the internet.
+
+### Running `UnattendedISOImage` from the CLI
+
+Use [`playbooks/BuildISOs.yml`](playbooks/BuildISOs.yml) with any combination of the six case-insensitive filters (`manufacturer`, `product`, `family`, `version`, `architecture`, `edition` — omitted or `"*"` matches all) and `force=true`:
+
+```bash
+# Build every folder that has a source image but no '* - unattended.{iso,img}' yet
+ansible-playbook playbooks/BuildISOs.yml -K --ask-vault-pass
+
+# Process only Microsoft images (and force overwrite existing unattended ISOs)
+ansible-playbook playbooks/BuildISOs.yml -K --ask-vault-pass -e "manufacturer=Microsoft" -e "force=true"
+
+# Process only Red Hat Enterprise Linux (excludes Fedora and everything else)
+ansible-playbook playbooks/BuildISOs.yml -K --ask-vault-pass -e 'product="Red Hat Enterprise Linux"'
+
+# Process only Windows Server (excludes Windows Desktop)
+ansible-playbook playbooks/BuildISOs.yml -K --ask-vault-pass -e "product=Windows" -e "family=Server"
+
+# Process only Windows Server Standard edition (force overwrite)
+ansible-playbook playbooks/BuildISOs.yml -K --ask-vault-pass -e "product=Windows" -e "family=Server" -e "edition=Standard" -e "force=true"
+
+# Process only VMware ESXi 8/9, openSUSE, or OpenWRT
+ansible-playbook playbooks/BuildISOs.yml -K --ask-vault-pass -e "family=ESXi"
+ansible-playbook playbooks/BuildISOs.yml -K --ask-vault-pass -e "product=openSUSE"
+ansible-playbook playbooks/BuildISOs.yml -K --ask-vault-pass -e "manufacturer=OpenWRT"
+
+# Filter by minor version or architecture alias (x86 / x86_64 / amd64 all match each other)
+ansible-playbook playbooks/BuildISOs.yml -K --ask-vault-pass -e "product=Ubuntu" -e "version=26.04" -e "architecture=amd64" -e "force=true"
+```
 
 ---
 
@@ -369,7 +467,7 @@ KVM hypervisor setup, hands-free OS ISO remastering, and VM lifecycle provisioni
 | Role | Description |
 | --- | --- |
 | `KVM` | Installs QEMU/KVM, libvirt, virt-manager, OVMF, and `swtpm`; configures polkit/group access, IOMMU/VFIO PCIe passthrough, graceful VM shutdown on host poweroff, and reconciles libvirt NAT networks declared in `create_networks`. |
-| `UnattendedISOImage` | Scans `iso_images.base_dir` across the `Manufacturer/Product/Family/Version/Architecture` catalog hierarchy, skips folders that already contain an `*unattended.iso` unless `force: true` is set, supports filtering via `manufacturer`, `product`, `family`, `version`, `architecture`, and `edition` (`"*"` = all), and bakes unattended Windows Server, RHEL/Alma/Rocky/Fedora Kickstart, and Ubuntu Autoinstall ISOs in place (with VirtIO drivers, OpenSSH, SSH keys, and `HOMELABCFG` network hooks). |
+| `UnattendedISOImage` | Auto-discovers downloaded source images under `iso_images.base_dir` (`<Manufacturer>/<Product>/<Family>/<Version>/<Architecture>/`), inspects each image to pick the matching builder (`windows` with WIM XML edition discovery, `kickstart`, `autoinstall`, `autoyast`, `agama`, `esxi`, `openwrt`), skips folders that already contain an `*unattended.{iso,img}` unless `force: true` is set, supports filtering via `manufacturer`, `product`, `family`, `version`, `architecture`, and `edition` (`"*"` = all), and caches VirtIO drivers inside `<base_dir>/Microsoft/Windows/virtio-win.iso`. |
 | `VM` | Provisions KVM/libvirt VMs from the `VirtualMachines` inventory group (all VMs or filtered via `kvm_vm_only`), including `.qcow2` disks, PCIe passthrough with `type`/`format` support and host-disk safety guards, MAC-to-IP derivation, and per-VM `HOMELABCFG` seed ISOs. |
 
 ### 3. `roles/Infrastructure/`
