@@ -159,8 +159,9 @@
                 oidc_client_secret,
                 oidc_issuer_url,
                 oidc_scopes,
+                oidc_token_lifespan,
                 ca_file,
-            ) = sys.argv[1:15]
+            ) = sys.argv[1:16]
 
             oidc_enabled = oidc_enabled_str.lower() == "true"
             oidc_active = False
@@ -255,6 +256,10 @@
                             "http://localhost:4466/oidc-callback",
                         ]
                         web_origin = f"https://{headlamp_hostname}"
+                        desired_attrs = {
+                            "use.refresh.tokens": "true",
+                            "access.token.lifespan": str(oidc_token_lifespan),
+                        }
                         payload = {
                             "clientId": oidc_client_id,
                             "name": "Headlamp Kubernetes UI",
@@ -269,6 +274,7 @@
                             "webOrigins": [web_origin],
                             "rootUrl": web_origin,
                             "baseUrl": web_origin,
+                            "attributes": desired_attrs,
                         }
                         if not existing:
                             st_cr, _ = kc_req("POST", f"/admin/realms/{kc_realm}/clients", data=payload, token=token)
@@ -281,9 +287,13 @@
                                 existing = next((c for c in (clients or []) if c.get("clientId") == oidc_client_id), None)
                         else:
                             cur_uris = set(existing.get("redirectUris") or [])
-                            if not set(redirect_uris).issubset(cur_uris):
+                            cur_attrs = dict(existing.get("attributes") or {})
+                            attrs_changed = any(cur_attrs.get(k) != v for k, v in desired_attrs.items())
+                            if (not set(redirect_uris).issubset(cur_uris)) or attrs_changed:
                                 existing["redirectUris"] = sorted(cur_uris.union(redirect_uris))
                                 existing["webOrigins"] = sorted(set(existing.get("webOrigins") or []).union([web_origin]))
+                                cur_attrs.update(desired_attrs)
+                                existing["attributes"] = cur_attrs
                                 kc_req("PUT", f"/admin/realms/{kc_realm}/clients/{existing['id']}", data=existing, token=token)
 
                         if existing and existing.get("id"):
@@ -334,6 +344,7 @@
           - "{{ headlamp_oidc_client_secret }}"
           - "{{ headlamp_oidc_issuer_url }}"
           - "{{ headlamp_oidc_scopes }}"
+          - "{{ headlamp_oidc_token_lifespan_seconds | string }}"
           - "{{ headlamp_ca_cert_file }}"
       register: _headlamp_oidc_sync
       changed_when: >-
