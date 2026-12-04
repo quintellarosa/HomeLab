@@ -34,7 +34,8 @@ HomeLab/
 └── roles/
     ├── Workstation/           # Desktop tools, GNOME settings, browsers, IDE, sync & peripherals
     ├── Virtualization/        # KVM hypervisor, unattended ISO baking, and VM provisioning
-    ├── Infrastructure/        # Network validation, Docker, PostgreSQL, and Split-DNS
+    ├── Infrastructure/        # Network validation, Docker, and Split-DNS
+    ├── DBManagers/            # Database engines and database administration tools (PostgreSQL, pgAdmin)
     ├── Kubernetes/            # K8s control plane, CNI, MetalLB, cert-manager, storage, and dispatcher
     ├── KubernetesApps/        # Cluster workloads dispatched dynamically via cluster deploys:
     └── WindowsServer/         # Windows Server Active Directory, DNS, and DHCP roles
@@ -46,8 +47,11 @@ HomeLab/
 # Provision the workstation, KVM bridges, Docker, PostgreSQL, Kubernetes, and all cluster apps
 ansible-playbook playbooks/DellPrecision7550.yml -K --ask-vault-pass
 
-# Bake unattended OS ISO images (all matched ISOs, or a single ISO via unattended_iso_only)
+# Bake unattended OS ISO images (all folders missing an unattended ISO, or filtered/forced)
 ansible-playbook playbooks/BuildISOs.yml -K --ask-vault-pass
+ansible-playbook playbooks/BuildISOs.yml -K --ask-vault-pass -e "manufacturer=Microsoft" -e "force=true"
+ansible-playbook playbooks/BuildISOs.yml -K --ask-vault-pass -e 'product="Red Hat Enterprise Linux"'
+ansible-playbook playbooks/BuildISOs.yml -K --ask-vault-pass -e "product=Windows" -e "family=Server" -e "edition=Standard" -e "force=true"
 
 # Provision KVM virtual machines (all VMs for this hypervisor, or a single VM via kvm_vm_only)
 ansible-playbook playbooks/CreateVMs.yml -K
@@ -69,7 +73,7 @@ ansible-playbook playbooks/DomainController.yml --ask-vault-pass
 | `domain` | Internal DNS and Active Directory domain name (e.g., `quintellarosa.home`). |
 | `target_user` | Dynamically resolves the executing non-root user (`SUDO_USER` or `USER`) for home paths and group memberships. |
 | `networks` | Multi-network catalog (`lab01`, `lab02`, etc.) defining subnets, gateways, DNS servers, and DHCP/LoadBalancer IP ranges. |
-| `iso_images` | Catalog of unattended OS ISOs (`source_dir`, `output_dir`, `virtio_win_url`, and per-architecture/OS matching rules and builders). |
+| `iso_images` | Hierarchical ISO catalog (`base_dir` and `catalog:` organized as `Manufacturer → Product → Family → Version → Architecture`, with `virtio_win_url` & `virtio_win_path` under `catalog.Microsoft.Windows`) scanned in-place by `UnattendedISOImage` and `VM`. |
 
 ### 2. Host Groups (`all.children`)
 
@@ -81,6 +85,7 @@ ansible-playbook playbooks/DomainController.yml --ask-vault-pass
 | `LibvirtHypervisors` | Hosts running KVM/libvirt and the list of virtual networks they own (`create_networks: ["lab01"]`). |
 | `WindowsDomainServices` | Windows Server Domain Controller connection settings (`ansible_connection: ssh`, `ansible_shell_type: powershell`, `ansible_host` derived from `networks[nics.nic01.source].dns.primary`). |
 | `PostgreSQL` | Hosts running PostgreSQL (local workstation or dedicated DB VM). |
+| `pgAdmin` | Hosts where pgAdmin 4 should be installed, with object-like `pgadmin:` overrides (`pgadmin.mode`, `pgadmin.state`, `pgadmin.apparmor.enabled`, etc.). |
 | `KubernetesClusters` | One child group per cluster (`Precision7550`, `k8s_main`, `k8s_aws`), each defining `k8s_cluster`, `attached_networks`, `cni`, master/worker nodes (`allow_running_pods`, `bind_to_interface`), and a `deploys:` dictionary. |
 
 ### 3. Cluster Workloads (`deploys:`)
@@ -255,7 +260,7 @@ VirtualMachines:
         family: "Server"
         version: "2025"
         edition: "Standard"
-        iso: "Windows Server 2025 Standard.iso"
+        iso: "Windows Server 2025 Standard x86 - unattended.iso"
 
     # Example 2: Linux VM with virtual qcow2 disk
     LclLnxLabPSQL01:
@@ -285,10 +290,11 @@ VirtualMachines:
           device_model: virtio-net-pci
           mac_address: "56:54:00:00:01:15"
       os:
-        manufacturer: "RedHat"
-        name: "RedHat"
+        manufacturer: "Red Hat"
+        name: "Enterprise Linux"
+        family: "Server"
         version: "10"
-        iso: "RHEL 10.3.iso"
+        iso: "Red Hat Enterprise Linux 10.3 x86 - unattended.iso"
 ```
 
 ### Deterministic MAC-to-IP Addressing
@@ -330,10 +336,10 @@ ansible-playbook playbooks/CreateVMs.yml -K -e "kvm_vm_only=LclLnxLabIPAM01" -e 
 
 ## Available Role Groups
 
-Roles are organized into **6 category directories** under `roles/` and resolved automatically via `roles_path` in [`ansible.cfg`](ansible.cfg) so playbooks and `Deploys` reference every role by its short name:
+Roles are organized into **7 category directories** under `roles/` and resolved automatically via `roles_path` in [`ansible.cfg`](ansible.cfg) so playbooks and `Deploys` reference every role by its short name:
 
 ```ini
-roles_path = roles:roles/Workstation:roles/Virtualization:roles/Infrastructure:roles/Kubernetes:roles/KubernetesApps:roles/WindowsServer
+roles_path = roles:roles/Workstation:roles/Virtualization:roles/Infrastructure:roles/DBManagers:roles/Kubernetes:roles/KubernetesApps:roles/WindowsServer
 ```
 
 ### 1. `roles/Workstation/`
@@ -354,21 +360,28 @@ KVM hypervisor setup, hands-free OS ISO remastering, and VM lifecycle provisioni
 
 | Role | Description |
 | --- | --- |
-| `KVM` | Installs QEMU/KVM, libvirt, virt-manager, OVMF, and `swtpm`; configures polkit/group access, IOMMU/VFIO PCIe passthrough, and reconciles libvirt NAT networks declared in `create_networks`. |
-| `UnattendedISOImage` | Discovers downloaded source ISOs in `iso_images.source_dir` and bakes idempotent unattended Windows Server, RHEL/Alma/Rocky/Fedora Kickstart, and Ubuntu Autoinstall ISOs (with VirtIO drivers, OpenSSH, SSH keys, and `HOMELABCFG` network hooks). |
+| `KVM` | Installs QEMU/KVM, libvirt, virt-manager, OVMF, and `swtpm`; configures polkit/group access, IOMMU/VFIO PCIe passthrough, graceful VM shutdown on host poweroff, and reconciles libvirt NAT networks declared in `create_networks`. |
+| `UnattendedISOImage` | Scans `iso_images.base_dir` across the `Manufacturer/Product/Family/Version/Architecture` catalog hierarchy, skips folders that already contain an `*unattended.iso` unless `force: true` is set, supports filtering via `manufacturer`, `product`, `family`, `version`, `architecture`, and `edition` (`"*"` = all), and bakes unattended Windows Server, RHEL/Alma/Rocky/Fedora Kickstart, and Ubuntu Autoinstall ISOs in place (with VirtIO drivers, OpenSSH, SSH keys, and `HOMELABCFG` network hooks). |
 | `VM` | Provisions KVM/libvirt VMs from the `VirtualMachines` inventory group (all VMs or filtered via `kvm_vm_only`), including `.qcow2` disks, PCIe passthrough with `type`/`format` support and host-disk safety guards, MAC-to-IP derivation, and per-VM `HOMELABCFG` seed ISOs. |
 
 ### 3. `roles/Infrastructure/`
-Core host networking, container runtime, database, and DNS services.
+Core host networking, container runtime, and DNS services.
 
 | Role | Description |
 | --- | --- |
 | `NetworkValidation` | Validates global `domain` and every `networks` entry (CIDR math, non-overlapping ranges, no physical LAN or Kubernetes CIDR conflicts) and publishes `validated_networks`. |
 | `Docker` | Installs Docker Engine and configures user group access across Debian, RedHat, and SUSE. |
-| `PostgreSQL` | Generic, application-agnostic PostgreSQL installation with dynamic libvirt bridge/NIC binding and systemd startup ordering. |
 | `SplitDNS` | Configures per-link `systemd-resolved` split-DNS on the host and patches Kubernetes CoreDNS to forward `~<domain>` queries to the internal DNS server. |
 
-### 4. `roles/Kubernetes/`
+### 4. `roles/DBManagers/`
+Database engines and database management clients.
+
+| Role | Description |
+| --- | --- |
+| `PostgreSQL` | Generic, application-agnostic PostgreSQL installation with dynamic libvirt bridge/NIC binding and systemd startup ordering. |
+| `pgAdmin` | Configures the official pgAdmin 4 APT/RPM repository (or isolated venv on SUSE) and installs the latest pgAdmin 4 (`pgadmin.mode`: `desktop`, `web`, or `both`) using object-like `pgadmin:` inventory overrides, with Ubuntu 24.04+ AppArmor userns support. |
+
+### 5. `roles/Kubernetes/`
 Kubernetes control-plane bootstrap and cluster-wide infrastructure primitives.
 
 | Role | Description |
@@ -380,7 +393,7 @@ Kubernetes control-plane bootstrap and cluster-wide infrastructure primitives.
 | `StorageClass` | Installs Rancher `local-path-provisioner` and marks it as the cluster's default `StorageClass`. |
 | `Deploys` | Dynamic workload dispatcher that reads the target cluster's `deploys:` dictionary in `inventory.yml` and runs each declared application role in dependency order. |
 
-### 5. `roles/KubernetesApps/`
+### 6. `roles/KubernetesApps/`
 Self-hosted platform applications deployed onto Kubernetes clusters via `deploys:`.
 
 | Role | Description |
@@ -394,7 +407,7 @@ Self-hosted platform applications deployed onto Kubernetes clusters via `deploys
 | `Crossplane` | Installs Helm and the `crossplane` CLI, syncs the HomeLab Root CA bundle for private registries, and deploys Crossplane via its official Helm chart with declarative provider/function/configuration package support. |
 | `RomM` | Provisions RomM's external PostgreSQL database and deploys RomM (Folder Structure B, host game library mount, combined CA bundle, and Keycloak OIDC SSO). |
 
-### 6. `roles/WindowsServer/`
+### 7. `roles/WindowsServer/`
 Windows Server 2025 Domain Controller roles (uses `ansible.windows`, `community.windows`, and `microsoft.ad`).
 
 | Role | Description |

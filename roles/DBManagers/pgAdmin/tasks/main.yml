@@ -1,0 +1,70 @@
+---
+- name: Ensure OS family is supported by pgAdmin role
+  ansible.builtin.assert:
+    that:
+      - ansible_facts['os_family'] in ['Debian', 'RedHat', 'Suse']
+    fail_msg: "Unsupported OS family '{{ ansible_facts['os_family'] }}' for pgAdmin role (supported: Debian, RedHat, Suse)."
+
+- name: Ensure host architecture is supported by official pgAdmin 4 APT/RPM packages
+  ansible.builtin.assert:
+    that:
+      - ansible_facts['architecture'] in ['x86_64', 'amd64']
+    fail_msg: "Official pgAdmin 4 Linux APT/RPM repositories support x86_64/amd64 (detected: '{{ ansible_facts['architecture'] }}')."
+  when: ansible_facts['os_family'] in ['Debian', 'RedHat']
+
+- name: Verify pgadmin.mode is valid
+  ansible.builtin.assert:
+    that:
+      - (_pgadmin_cfg.mode | lower) in ['desktop', 'web', 'both']
+    fail_msg: "Invalid pgadmin.mode '{{ _pgadmin_cfg.mode }}'. Supported values: desktop, web, both."
+
+- name: Ensure ca-certificates is installed for pgAdmin repository access
+  ansible.builtin.package:
+    name: ca-certificates
+    state: present
+
+- name: Configure official pgAdmin 4 repository on Debian family
+  ansible.builtin.include_tasks: debian.yml
+  when: ansible_facts['os_family'] == 'Debian'
+
+- name: Configure official pgAdmin 4 repository on RedHat family
+  ansible.builtin.include_tasks: redhat.yml
+  when: ansible_facts['os_family'] == 'RedHat'
+
+- name: Install pgAdmin 4 on SUSE family
+  ansible.builtin.include_tasks: suse.yml
+  when: ansible_facts['os_family'] == 'Suse'
+
+- name: Install latest pgAdmin 4 package ({{ _pgadmin_package }}) on Debian / RedHat
+  ansible.builtin.package:
+    name: "{{ _pgadmin_package }}"
+    state: "{{ _pgadmin_cfg.state }}"
+  when: ansible_facts['os_family'] in ['Debian', 'RedHat']
+
+- name: Configure AppArmor profile for pgAdmin 4 Desktop on Ubuntu 24.04+ (Debian)
+  when:
+    - ansible_facts['os_family'] == 'Debian'
+    - (_pgadmin_cfg.mode | lower) in ['desktop', 'both']
+    - _pgadmin_cfg.apparmor.enabled | bool
+  block:
+    - name: Check if pgAdmin 4 binary, AppArmor ABI 4.0, and apparmor_parser are available
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      register: _pgadmin_apparmor_checks
+      loop:
+        - "{{ _pgadmin_cfg.apparmor.desktop_binary }}"
+        - /etc/apparmor.d/abi/4.0
+        - /usr/sbin/apparmor_parser
+
+    - name: Install pgAdmin 4 AppArmor profile
+      ansible.builtin.template:
+        src: apparmor-pgadmin4.j2
+        dest: /etc/apparmor.d/pgadmin4
+        owner: root
+        group: root
+        mode: "0644"
+      when:
+        - _pgadmin_apparmor_checks.results[0].stat.exists
+        - _pgadmin_apparmor_checks.results[1].stat.exists
+        - _pgadmin_apparmor_checks.results[2].stat.exists
+      notify: Reload pgAdmin 4 AppArmor profile

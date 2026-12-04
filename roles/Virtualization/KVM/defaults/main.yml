@@ -28,6 +28,12 @@ kvm_vfio_softdeps:
 # Ignore unhandled MSRs in KVM (recommended for Windows / Windows Server guests)
 kvm_ignore_msrs: true
 
+# Graceful VM shutdown on host poweroff / reboot (GNOME Power Off, systemctl poweroff, reboot)
+# Configures libvirt-guests AND installs an agent-first / ACPI-fallback shutdown service.
+kvm_graceful_shutdown_enabled: true
+kvm_graceful_shutdown_timeout: 180
+kvm_graceful_shutdown_parallel: 10
+
 kvm_packages_by_family:
   Debian:
     common:

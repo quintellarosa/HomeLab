@@ -1,0 +1,86 @@
+---
+# Cross-distro graceful KVM/libvirt VM shutdown on host poweroff / reboot
+# Works for GNOME Power Off, systemctl poweroff, reboot, etc. on Debian, RedHat, and SUSE.
+
+- name: Determine libvirt-guests environment file path for OS family
+  ansible.builtin.set_fact:
+    _kvm_libvirt_guests_cfg: >-
+      {{
+        '/etc/default/libvirt-guests'
+        if ansible_facts['os_family'] == 'Debian'
+        else '/etc/sysconfig/libvirt-guests'
+      }}
+
+- name: Ensure parent directory for libvirt-guests config exists
+  ansible.builtin.file:
+    path: "{{ _kvm_libvirt_guests_cfg | dirname }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Configure libvirt-guests for graceful shutdown (not suspend) on host poweroff
+  ansible.builtin.lineinfile:
+    path: "{{ _kvm_libvirt_guests_cfg }}"
+    create: true
+    owner: root
+    group: root
+    mode: "0644"
+    regexp: "{{ item.regexp }}"
+    line: "{{ item.line }}"
+  loop:
+    - { regexp: '^#?\s*URIS=', line: 'URIS=default' }
+    - { regexp: '^#?\s*ON_BOOT=', line: 'ON_BOOT=ignore' }
+    - { regexp: '^#?\s*ON_SHUTDOWN=', line: 'ON_SHUTDOWN=shutdown' }
+    - { regexp: '^#?\s*PARALLEL_SHUTDOWN=', line: 'PARALLEL_SHUTDOWN={{ kvm_graceful_shutdown_parallel | int }}' }
+    - { regexp: '^#?\s*SHUTDOWN_TIMEOUT=', line: 'SHUTDOWN_TIMEOUT={{ kvm_graceful_shutdown_timeout | int }}' }
+  loop_control:
+    label: "{{ item.line }}"
+
+- name: Ensure libvirt-guests.service is enabled and active
+  ansible.builtin.systemd_service:
+    name: libvirt-guests.service
+    enabled: true
+    state: started
+  when:
+    - "'libvirt-guests.service' in ansible_facts.services"
+    - not ansible_check_mode
+
+- name: Ensure /usr/local/libexec exists for graceful VM shutdown helper
+  ansible.builtin.file:
+    path: /usr/local/libexec
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Install agent-first / ACPI-fallback graceful VM shutdown script
+  ansible.builtin.template:
+    src: homelab-libvirt-graceful-shutdown.sh.j2
+    dest: /usr/local/libexec/homelab-libvirt-graceful-shutdown.sh
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Install homelab-libvirt-graceful-shutdown systemd unit
+  ansible.builtin.template:
+    src: homelab-libvirt-graceful-shutdown.service.j2
+    dest: /etc/systemd/system/homelab-libvirt-graceful-shutdown.service
+    owner: root
+    group: root
+    mode: "0644"
+  register: _kvm_graceful_unit
+
+- name: Reload systemd daemon if graceful VM shutdown unit changed
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+  when:
+    - _kvm_graceful_unit is changed
+    - not ansible_check_mode
+
+- name: Enable and start homelab-libvirt-graceful-shutdown.service
+  ansible.builtin.systemd_service:
+    name: homelab-libvirt-graceful-shutdown.service
+    enabled: true
+    state: started
+  when: not ansible_check_mode

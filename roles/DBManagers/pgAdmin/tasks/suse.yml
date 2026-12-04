@@ -1,0 +1,30 @@
+---
+# Upstream pgAdmin does not publish an official Zypper repository; install latest wheel into an isolated venv
+- name: Ensure Python 3 and venv tooling are installed for pgAdmin 4 (SUSE)
+  ansible.builtin.package:
+    name:
+      - python3
+      - python3-pip
+      - python3-virtualenv
+    state: present
+
+- name: Create isolated Python virtual environment for pgAdmin 4 (SUSE)
+  ansible.builtin.command:
+    cmd: "python3 -m venv {{ _pgadmin_cfg.suse.venv_dir }}"
+    creates: "{{ _pgadmin_cfg.suse.venv_dir }}/bin/pip"
+  when: not ansible_check_mode
+
+- name: Install or upgrade pgAdmin 4 to latest release inside virtual environment (SUSE)
+  ansible.builtin.command:
+    cmd: "{{ _pgadmin_cfg.suse.venv_dir }}/bin/pip install --upgrade pgadmin4"
+  register: _pgadmin_suse_pip
+  changed_when: "'Successfully installed' in (_pgadmin_suse_pip.stdout | default(''))"
+  when: not ansible_check_mode
+
+- name: Symlink pgadmin4 CLI launcher into /usr/local/bin (SUSE)
+  ansible.builtin.file:
+    src: "{{ _pgadmin_cfg.suse.venv_dir }}/bin/pgadmin4"
+    dest: /usr/local/bin/pgadmin4
+    state: link
+    force: true
+  when: not ansible_check_mode

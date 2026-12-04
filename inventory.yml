@@ -54,124 +54,133 @@ all:
             end: "192.168.2.250"
 
     iso_images:
-      source_dir: "/home/{{ target_user }}/ISO/Attended"
-      output_dir: "/home/{{ target_user }}/ISO/Unattended"
-      virtio_win_url: "https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/virtio-win.iso"
-      architecture:
-        x86_64:
+      base_dir: "/home/{{ target_user }}/ISO"
+      catalog:
+        Microsoft:
           Windows:
+            virtio_win_url: "https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/virtio-win.iso"
+            virtio_win_path: "Microsoft/Windows/virtio-win.iso"
             Server:
               "2025":
-                Standard:
+                x86:
                   source_globs:
                     - "*Windows*Server*2025*.iso"
                     - "*26100*SERVER*.iso"
                     - "*SERVER_EVAL*x64*.iso"
                   label_regex: "^(SSS_X64FREE|SERVER_EVAL_X64FRE).*"
-                  output: "Windows Server 2025 Standard.iso"
-                  builder: "windows"
-                  wim_image_name: "Windows Server 2025 SERVERSTANDARD"
-                  wim_index: 2
-                  virtio_os_dir: "2k25"
-                Datacenter:
-                  source_globs:
-                    - "*Windows*Server*2025*.iso"
-                    - "*26100*SERVER*.iso"
-                    - "*SERVER_EVAL*x64*.iso"
-                  label_regex: "^(SSS_X64FREE|SERVER_EVAL_X64FRE).*"
-                  output: "Windows Server 2025 Datacenter.iso"
-                  builder: "windows"
-                  wim_image_name: "Windows Server 2025 SERVERDATACENTER"
-                  wim_index: 4
-                  virtio_os_dir: "2k25"
+                  editions:
+                    Standard:
+                      builder: "windows"
+                      wim_image_name: "Windows Server 2025 SERVERSTANDARD"
+                      wim_index: 2
+                      virtio_os_dir: "2k25"
+                    Datacenter:
+                      builder: "windows"
+                      wim_image_name: "Windows Server 2025 SERVERDATACENTER"
+                      wim_index: 4
+                      virtio_os_dir: "2k25"
             Desktop:
               "11":
-                Pro:
+                x86:
                   source_globs:
                     - "*Windows*11*.iso"
                     - "*Win11*x64*.iso"
                   label_regex: "^(CCCOMA_X64FRE|ESD-ISO).*"
-                  output: "Windows 11 Pro.iso"
-                  builder: "windows"
-                  wim_image_name: "Windows 11 Pro"
-                  wim_index: 6
-                  virtio_os_dir: "w11"
-          RedHat:
-            Enterprise:
+                  editions:
+                    Pro:
+                      builder: "windows"
+                      wim_image_name: "Windows 11 Pro"
+                      wim_index: 6
+                      virtio_os_dir: "w11"
+        Red Hat:
+          Enterprise Linux:
+            Server:
               "10":
-                source_globs:
-                  - "*RedHat*10*.iso"
-                  - "*rhel-10*-x86_64-dvd.iso"
-                label_regex: "^RHEL-10-.*"
-                output: "Red Hat Enterprise Linux 10.3.iso"
-                builder: "kickstart"
+                x86:
+                  builder: "kickstart"
+                  output_prefix: "Red Hat Enterprise Linux"
+                  source_globs:
+                    - "*RedHat*10*.iso"
+                    - "*rhel-10*-x86_64-dvd.iso"
+                  label_regex: "^RHEL-10-.*"
               "9":
-                source_globs:
-                  - "*RedHat*9*.iso"
-                  - "*rhel-9*-x86_64-dvd.iso"
-                label_regex: "^RHEL-9-.*"
-                output: "Red Hat Enterprise Linux 9.9.iso"
-                builder: "kickstart"
-          AlmaLinux:
-            Enterprise:
-              "10":
-                source_globs:
-                  - "*Alma*10*.iso"
-                  - "*AlmaLinux-10*-x86_64-dvd.iso"
-                label_regex: "^AlmaLinux-10-.*"
-                output: "Alma Linux 10.3.iso"
-                builder: "kickstart"
-          RockyLinux:
-            Enterprise:
-              "10":
-                source_globs:
-                  - "*Rocky*10*.iso"
-                  - "*Rocky-10*-x86_64-dvd.iso"
-                label_regex: "^Rocky-10-.*"
-                output: "Rocky Linux 10.3.iso"
-                builder: "kickstart"
+                x86:
+                  builder: "kickstart"
+                  output_prefix: "Red Hat Enterprise Linux"
+                  source_globs:
+                    - "*RedHat*9*.iso"
+                    - "*rhel-9*-x86_64-dvd.iso"
+                  label_regex: "^RHEL-9-.*"
           Fedora:
-            Workstation:
+            Desktop:
               "45":
-                source_globs:
-                  - "*Fedora*45*.iso"
-                  - "*Fedora-Workstation-Live-45*.iso"
-                label_regex: "^Fedora-WS-Live-45.*"
-                output: "Fedora Workstation 45.iso"
-                builder: "kickstart"
+                x86:
+                  builder: "kickstart"
+                  source_globs:
+                    - "*Fedora*45*.iso"
+                    - "*Fedora-Workstation-Live-45*.iso"
+                  label_regex: "^Fedora-WS-Live-45.*"
+            Server:
+              "45":
+                x86:
+                  builder: "kickstart"
+                  source_globs:
+                    - "*Fedora-Server*45*.iso"
+                  label_regex: "^Fedora-S-dvd-x86_64-45.*"
+        AlmaLinux.org:
+          Alma Linux:
+            Server:
+              "10":
+                x86:
+                  builder: "kickstart"
+                  source_globs:
+                    - "*Alma*10*.iso"
+                    - "*AlmaLinux-10*-x86_64-dvd.iso"
+                  label_regex: "^AlmaLinux-10-.*"
+        RockyLinux.org:
+          Rocky Linux:
+            Server:
+              "10":
+                x86:
+                  builder: "kickstart"
+                  source_globs:
+                    - "*Rocky*10*.iso"
+                    - "*Rocky-10*-x86_64-dvd.iso"
+                  label_regex: "^Rocky-10-.*"
+        Canonical:
           Ubuntu:
             Desktop:
-              "26.04":
-                source_globs:
-                  - "*[Uu]buntu*26.04*[Dd]esktop*.iso"
-                label_regex: "^Ubuntu 26\\.04.*amd64$"
-                url: ""
-                output: "Ubuntu 26.04 Desktop.iso"
-                builder: "autoinstall"
-              "26.10":
-                source_globs:
-                  - "*[Uu]buntu*26.10*[Dd]esktop*.iso"
-                label_regex: "^Ubuntu 26\\.10.*amd64$"
-                url: ""
-                output: "Ubuntu 26.10 Desktop.iso"
-                builder: "autoinstall"
+              "26":
+                x86:
+                  builder: "autoinstall"
+                  releases:
+                    "26.04":
+                      source_globs:
+                        - "*[Uu]buntu*26.04*[Dd]esktop*.iso"
+                      label_regex: "^Ubuntu 26\\.04.*amd64$"
+                      url: ""
+                    "26.10":
+                      source_globs:
+                        - "*[Uu]buntu*26.10*[Dd]esktop*.iso"
+                      label_regex: "^Ubuntu 26\\.10.*amd64$"
+                      url: ""
             Server:
-              "26.04":
-                source_globs:
-                  - "*[Uu]buntu*[Ss]erver*26.04*.iso"
-                  - "*ubuntu-26.04*-live-server-amd64.iso"
-                label_regex: "^Ubuntu-Server 26\\.04.*amd64$"
-                url: "https://releases.ubuntu.com/26.04/ubuntu-26.04.1-live-server-amd64.iso"
-                output: "Ubuntu 26.04 Server.iso"
-                builder: "autoinstall"
-              "26.10":
-                source_globs:
-                  - "*[Uu]buntu*[Ss]erver*26.10*.iso"
-                  - "*ubuntu-26.10*-live-server-amd64.iso"
-                label_regex: "^Ubuntu-Server 26\\.10.*amd64$"
-                url: ""
-                output: "Ubuntu 26.10 Server.iso"
-                builder: "autoinstall"
+              "26":
+                x86:
+                  builder: "autoinstall"
+                  releases:
+                    "26.04":
+                      source_globs:
+                        - "*[Uu]buntu*[Ss]erver*26.04*.iso"
+                        - "*ubuntu-26.04*-live-server-amd64.iso"
+                      label_regex: "^Ubuntu-Server 26\\.04.*amd64$"
+                      url: "https://releases.ubuntu.com/26.04/ubuntu-26.04.1-live-server-amd64.iso"
+                    "26.10":
+                      source_globs:
+                        - "*[Uu]buntu*[Ss]erver*26.10*.iso"
+                        - "*ubuntu-26.10*-live-server-amd64.iso"
+                      label_regex: "^Ubuntu-Server 26\\.10.*amd64$"
+                      url: ""
 
   children:
 
@@ -234,7 +243,7 @@ all:
           nics:
             nic01:
               source: "lab01"
-              device_model: virtio-net-pci
+              device_model: e1000e
               mac_address: "56:54:00:00:01:02"
           os:
             manufacturer: "Microsoft"
@@ -242,7 +251,7 @@ all:
             family: "Server"
             version: "2025"
             edition: "Standard"
-            iso: "Windows Server 2025 Standard.iso"
+            #iso: "Windows Server 2025 Standard x86 - unattended.iso"
 
 
         # LclLnxLabIPAM01:
@@ -272,10 +281,11 @@ all:
         #       device_model: virtio-net-pci
         #       mac_address: "56:54:00:00:01:03"
         #   os:
-        #     manufacturer: "RedHat"
-        #     name: "RedHat"
+        #     manufacturer: "Red Hat"
+        #     name: "Enterprise Linux"
+        #     family: "Server"
         #     version: "10"
-        #     iso: "RHEL 10.3.iso"
+        #     iso: "Red Hat Enterprise Linux 10.3 x86 - unattended.iso"
 
         # LclLnxLabPSQL01:
         #   hypervisor: "DellPrecision7550"
@@ -304,10 +314,11 @@ all:
         #       device_model: virtio-net-pci
         #       mac_address: "56:54:00:00:01:15"
         #   os:
-        #     manufacturer: "RedHat"
-        #     name: "RedHat"
+        #     manufacturer: "Red Hat"
+        #     name: "Enterprise Linux"
+        #     family: "Server"
         #     version: "10"
-        #     iso: "RHEL 10.3.iso"
+        #     iso: "Red Hat Enterprise Linux 10.3 x86 - unattended.iso"
 
 
 
@@ -343,7 +354,8 @@ all:
     ##                    Servers                   ##
     ##################################################
     
-    WindowsDomainServices: # DHCP, DNS and Active Directory
+    ## Windows Domain Services (DHCP, DNS and Active Directory)
+    WindowsDomainServices: 
       vars:
 
         ansible_connection: ssh
@@ -357,6 +369,7 @@ all:
           ansible_host: "{{ networks[nics.nic01.source].dns.primary }}"
 
 
+    ## PostgreSQL
     PostgreSQL:
       hosts:
 
@@ -365,6 +378,18 @@ all:
         LclLnxLabPSQL01:
           ansible_host: "192.168.1.21"
 
+    ## pgAdmin
+    pgAdmin:
+      hosts:
+        DellPrecision7550:
+          pgadmin:
+            mode: "desktop"
+            state: "latest"
+            apparmor:
+              enabled: true
+          
+
+    ## Kubernetes clusters
     KubernetesClusters:
       children:
 
