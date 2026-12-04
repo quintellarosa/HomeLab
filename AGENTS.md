@@ -13,8 +13,8 @@ This repository automates a personal HomeLab workstation (**Dell Precision 7550*
    - All Kubernetes cluster workloads are declared under each cluster's `deploys:` dictionary in `inventory.yml` and dispatched dynamically by `roles/Kubernetes/Deploys/`.
    - Each application role defines object-like defaults (`<app>_deploy_defaults`) recursively merged with `deploys.<App>` (`combine(..., recursive=True)`) so inventory values (`postgresql.host`, `postgresql.port`, `library.host_path`, etc.) always override role defaults.
    - Never assume applications share a single PostgreSQL server; every role works against either local or remote PostgreSQL.
-3. **Single encrypted Ansible Vault file (`vault/vault.yml`).**
-   - All secrets live in `vault/vault.yml` (loaded via `vars_files: [../vault/vault.yml]` in playbooks) and must be documented with placeholder values in `vault/vaultExample.yml`.
+3. **Single encrypted Ansible Vault file (`vault/vault.yml`, gitignored).**
+   - All local CLI secrets live in `vault/vault.yml` (gitignored so it is never pushed to public GitHub, loaded conditionally via `include_vars` in playbook `pre_tasks` when present, and supplied via AWX Custom Credential / Extra Vars or a private GitLab mirror in AWX) and must be documented with placeholder values in `vault/vaultExample.yml`.
    - Do **not** introduce `group_vars/` or `host_vars/` directories for secrets.
 4. **Cross-distro Linux roles (`ansible.builtin.*` only).**
    - All Linux roles must support `Debian`, `RedHat`, and `Suse` OS families and use **only** `ansible.builtin.*` modules (no external Galaxy collection dependencies on Linux workstation roles).

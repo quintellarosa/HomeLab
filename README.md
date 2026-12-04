@@ -32,7 +32,7 @@ HomeLab/
 │   ├── CreateVMs.yml          # KVM/libvirt virtual machine provisioning from VirtualMachines group
 │   └── RunRole.yml            # Generic AWX/CLI runner for arbitrary target_hosts + target_roles
 ├── vault/
-│   ├── vault.yml              # Encrypted single Ansible Vault file (secrets)
+│   ├── vault.yml              # Encrypted single Ansible Vault file (gitignored — local only)
 │   └── vaultExample.yml       # Unencrypted template documenting every required/optional vault key
 └── roles/
     ├── Workstation/           # Desktop tools, GNOME settings, browsers, IDE, sync & peripherals
@@ -130,9 +130,9 @@ Precision7550:
 
 ## Single Vault File (`vault/vault.yml`)
 
-All credentials and sensitive keys live in a **single encrypted Ansible Vault file**: `vault/vault.yml` (loaded via `vars_files: [../vault/vault.yml]` in playbooks). There are no scattered `group_vars/` or `host_vars/` secret files.
+All local CLI credentials and sensitive keys live in a **single encrypted Ansible Vault file**: `vault/vault.yml`. It is listed in [`.gitignore`](.gitignore) so it is never pushed to public GitHub; playbooks load it **conditionally** (`include_vars` when present on disk) so AWX can run directly from the public repository without requiring `vault/vault.yml` in Git. There are no scattered `group_vars/` or `host_vars/` secret files.
 
-[`vault/vaultExample.yml`](vault/vaultExample.yml) documents every required and optional variable with placeholder values.
+[`vault/vaultExample.yml`](vault/vaultExample.yml) documents every required and optional variable with placeholder values. On a total lab rebuild, copy `vault/vaultExample.yml` to `vault/vault.yml`, fill in your passwords, and encrypt it (or restore your private backup copy).
 
 ### Managing the Vault
 
@@ -159,6 +159,7 @@ ansible-vault view vault/vault.yml
 | Keycloak | `vault_keycloak_pg_password`, `vault_keycloak_admin_password`, `vault_keycloak_ad_bind_password` *(optional)* |
 | Backstage | `vault_backstage_pg_password` *(optional OIDC/GitLab/backend secrets auto-sync if omitted)* |
 | Argo CD | `vault_argocd_admin_password` *(optional OIDC secret auto-syncs from Keycloak)* |
+| Headlamp | `vault_headlamp_oidc_client_secret` *(optional — auto-syncs from Keycloak)* |
 | RomM | `vault_romm_pg_password` *(optional JWT, OIDC, IGDB, ScreenScraper, SteamGridDB, RetroAchievements keys)* |
 
 ---
@@ -435,10 +436,50 @@ This repository works out of the box from **both your local CLI and AWX** withou
 2. **Inventory Source**: Create an AWX Inventory with a **Sourced from a Project** source pointing to [`inventory.yml`](inventory.yml).
    - Set `target_user: <your_username>` in AWX **Inventory Variables** (with *Overwrite variables* unchecked on the source) or in Job Template **Extra Vars** (always wins). If omitted, `target_user` falls back to `ansible_user` from the attached Machine Credential.
    - Because `inventory.yml` checks `awx_job_id is defined`, AWX automatically connects to `DellPrecision7550` over **SSH** (`192.168.1.1`) and drops the local `~/.ssh/id_ed25519` override on `WindowsDomainServices` so AWX **Machine Credentials** take over.
-3. **Credentials**:
+3. **Credentials & Handling Secrets Without `vault/vault.yml` in Public Git**:
    - **Linux Machine Credential**: SSH username (`quintellarosa`), SSH private key, and Privilege Escalation (`sudo`) password.
    - **Windows Machine Credential**: SSH username (`Administrator`) and SSH private key for `DomainController`.
-   - **Ansible Vault Credential**: Vault password to decrypt [`vault/vault.yml`](vault/vault.yml).
+   - **HomeLab Secrets (`vault_*` variables)** — because `vault/vault.yml` is gitignored and loaded **conditionally** by all playbooks, choose either pattern in AWX:
+     - **Option A — AWX Custom Credential Type *(recommended when syncing from public GitHub)***:
+       1. In AWX, go to **Administration → Credential Types → Add** (e.g., `HomeLab Vault Secrets`).
+       2. Define secret fields for the `vault_*` keys you use (matching [`vault/vaultExample.yml`](vault/vaultExample.yml)) and inject them as `extra_vars`:
+          ```yaml
+          # Input Configuration
+          fields:
+            - id: vault_win_ad_safe_mode_password
+              type: string
+              label: AD DSRM Password
+              secret: true
+            - id: vault_vm_windows_admin_password
+              type: string
+              label: VM Windows Admin Password
+              secret: true
+            - id: vault_vm_linux_password
+              type: string
+              label: VM Linux Password
+              secret: true
+            - id: vault_keycloak_admin_password
+              type: string
+              label: Keycloak Admin Password
+              secret: true
+            - id: vault_keycloak_ad_bind_password
+              type: string
+              label: Keycloak AD Bind Password
+              secret: true
+            # Add any other vault_* keys needed by your Job Templates
+          ```
+          ```yaml
+          # Injector Configuration
+          extra_vars:
+            vault_win_ad_safe_mode_password: '{{ vault_win_ad_safe_mode_password }}'
+            vault_vm_windows_admin_password: '{{ vault_vm_windows_admin_password }}'
+            vault_vm_linux_password: '{{ vault_vm_linux_password }}'
+            vault_keycloak_admin_password: '{{ vault_keycloak_admin_password }}'
+            vault_keycloak_ad_bind_password: '{{ vault_keycloak_ad_bind_password }}'
+          ```
+       3. Create a Credential of that type, enter the secrets once (encrypted in AWX's PostgreSQL database), and attach it to your Job Templates.
+     - **Option B — Private Local GitLab Mirror + Ansible Vault Credential**:
+       - Push a private copy of the repo (with encrypted `vault/vault.yml`) to your local GitLab (`https://gitlab.quintellarosa.home`), point your AWX Project there, and attach an **Ansible Vault Credential** to your Job Templates. Playbooks will detect `vault/vault.yml` automatically and decrypt it.
 4. **Job Templates & Surveys**:
    - Run individual roles on `DellPrecision7550` or `DomainController` using **Job Tags** (`--tags`, e.g., `pgAdmin`, `KVM`, `DNS`).
    - Use [`playbooks/RunRole.yml`](playbooks/RunRole.yml) with an AWX **Survey** (`target_hosts`, `target_roles`, `run_become`) to run any role or role list on any host/group (such as `UbuntuServers` or `PostgreSQL`).
