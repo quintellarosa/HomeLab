@@ -1,3 +1,4 @@
 secrets/
 .vault_pass*
+vault/vault.yml
 

@@ -1,0 +1,51 @@
+# Managed by Ansible (Crossplane role)
+replicas: {{ crossplane_replicas | int }}
+revisionHistoryLimit: {{ crossplane_revision_history_limit | int }}
+
+{% if (crossplane_args | default([]) | length) > 0 %}
+args:
+{% for arg in crossplane_args %}
+  - "{{ arg }}"
+{% endfor %}
+{% endif %}
+
+webhooks:
+  enabled: {{ 'true' if (crossplane_webhooks_enabled | bool) else 'false' }}
+
+usages:
+  enabled: {{ 'true' if (crossplane_usages_enabled | bool) else 'false' }}
+
+rbacManager:
+  deploy: {{ 'true' if (crossplane_rbac_manager_deploy | bool) else 'false' }}
+  replicas: {{ crossplane_rbac_manager_replicas | int }}
+  revisionHistoryLimit: {{ crossplane_rbac_manager_revision_history_limit | int }}
+
+{% if (crossplane_provider_packages | default([]) | length) > 0 %}
+provider:
+  packages:
+{% for pkg in crossplane_provider_packages %}
+    - "{{ pkg }}"
+{% endfor %}
+{% endif %}
+
+{% if (crossplane_function_packages | default([]) | length) > 0 %}
+function:
+  packages:
+{% for pkg in crossplane_function_packages %}
+    - "{{ pkg }}"
+{% endfor %}
+{% endif %}
+
+{% if (crossplane_configuration_packages | default([]) | length) > 0 %}
+configuration:
+  packages:
+{% for pkg in crossplane_configuration_packages %}
+    - "{{ pkg }}"
+{% endfor %}
+{% endif %}
+
+{% if _crossplane_ca_cert_stat.stat.exists | default(false) %}
+registryCaBundleConfig:
+  name: "{{ crossplane_ca_configmap_name }}"
+  key: "{{ crossplane_ca_configmap_key }}"
+{% endif %}

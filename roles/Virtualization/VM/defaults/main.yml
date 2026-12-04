@@ -1,0 +1,59 @@
+---
+# VM — provision KVM/libvirt VMs from inventory 'VirtualMachines' group
+kvm_vm_owner: "{{ target_user | default(lookup('ansible.builtin.env', 'SUDO_USER') or lookup('ansible.builtin.env', 'USER'), true) }}"
+
+# Root ISO directory organized as <base_dir>/<Manufacturer>/<Product>/<Family>/<Version>/<Architecture>/
+kvm_vm_iso_dir: "{{ iso_images.base_dir | default('/home/' ~ kvm_vm_owner ~ '/ISO') }}"
+
+# Directory where virtual disk images (.qcow2) are created for VMs declaring 'disks:'
+kvm_vm_disk_dir: "/var/lib/libvirt/images"
+kvm_vm_disk_format: "qcow2"
+
+# Optional VM filter: empty creates all VMs in 'VirtualMachines' assigned to this hypervisor.
+# Accepts either a single VM name string (e.g. -e kvm_vm_only=LclLnxLabIPAM01)
+# or a list of VM names (e.g. -e 'kvm_vm_only=["LclLnxLabIPAM01","LclLnxLabPSQL01"]').
+kvm_vm_only: []
+
+# Start newly created VMs immediately (triggers hands-free OS installation from attached ISO)
+kvm_vm_start: true
+
+# Safety defaults: existing VMs are never destroyed/recreated unless explicitly requested
+kvm_vm_force_recreate: false
+kvm_vm_delete_disks_on_recreate: false
+
+# Default graphics protocol ('spice' or 'vnc'), bound to localhost only
+kvm_vm_graphics: "spice"
+kvm_vm_graphics_listen: "127.0.0.1"
+
+# Automatically attach emulated TPM 2.0 (swtpm) for Windows guests (or when vm.tpm is true)
+kvm_vm_enable_tpm: true
+
+# Generate and attach a tiny per-VM 'HOMELABCFG' seed ISO with MAC-derived static IP / DHCP config
+kvm_vm_attach_netcfg_iso: true
+
+# On libvirt-managed DHCP networks (networks.<net>.dhcp.libvirt == true), also register static DHCP host mappings
+kvm_vm_register_libvirt_dhcp_host: true
+
+# Cross-distro packages required on the hypervisor (Debian, RedHat, SUSE)
+kvm_vm_packages_by_family:
+  Debian:
+    - libvirt-clients
+    - virtinst
+    - qemu-utils
+    - pciutils
+    - libosinfo-bin
+    - xorriso
+  RedHat:
+    - libvirt-client
+    - virt-install
+    - qemu-img
+    - pciutils
+    - libosinfo
+    - xorriso
+  Suse:
+    - libvirt-client
+    - virt-install
+    - qemu-tools
+    - pciutils
+    - libosinfo
+    - xorriso

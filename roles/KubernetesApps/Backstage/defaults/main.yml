@@ -1,0 +1,117 @@
+---
+# Object-like role defaults recursively overridden by inventory 'deploys.Backstage' (inventory prevails)
+_backstage_primary_network: "{{ bind_to_interface | default((attached_networks | default([]) | first) | default((create_networks | default([]) | first) | default('', true), true), true) }}"
+backstage_deploy_defaults:
+  name: "backstage"
+  namespace: "backstage"
+  image: "quay.io/rhdh-community/rhdh:1.9"
+  hostname: "backstage.{{ domain }}"
+  postgresql:
+    host: "{{ networks[_backstage_primary_network].gateway if (networks is defined and (_backstage_primary_network in networks)) else '' }}"
+    port: 5432
+    database: "backstage"
+    user: "backstage"
+    sslmode: "prefer"
+  auth:
+    allow_guest: false
+    gitlab_enabled: true
+    oidc_enabled: true
+  rbac:
+    enabled: true
+    admin_users:
+      - "user:default/root"
+      - "user:default/administrator"
+  kubernetes:
+    enabled: true
+    cluster_name: "{{ k8s_cluster | default('local') }}"
+    cluster_title: "HomeLab ({{ k8s_cluster | default('local') }})"
+    cluster_url: "https://kubernetes.default.svc"
+    dashboard_url: "https://headlamp.{{ domain }}"
+    dashboard_app: "standard"
+    skip_metrics_lookup: true
+    catalog_components_enabled: true
+
+_backstage_cfg: >-
+  {{
+    backstage_deploy_defaults
+    | combine(
+        (deploys.Backstage | default({}))
+        if (deploys is defined and deploys is mapping and deploys.Backstage is defined and deploys.Backstage is mapping)
+        else {},
+        recursive=True
+      )
+  }}
+
+# Backstage.io (Red Hat Developer Hub Community distribution) image & placement
+backstage_name: "{{ _backstage_cfg.name }}"
+backstage_namespace: "{{ _backstage_cfg.namespace }}"
+backstage_image: "{{ _backstage_cfg.image }}"
+backstage_manifest_dir: "/etc/kubernetes/backstage"
+backstage_port: 7007
+
+# Branding & Web UI / TLS settings (follows global inventory 'domain')
+backstage_app_title: "HomeLab Developer Portal"
+backstage_org_name: "Quintella Rosa HomeLab"
+backstage_hostname: "{{ _backstage_cfg.hostname }}"
+backstage_gitlab_hostname: "gitlab.{{ domain }}"
+backstage_ingress_class_name: "cilium"
+backstage_cert_manager_issuer: "homelab-ca"
+backstage_tls_secret_name: "{{ backstage_name }}-tls-secret"
+
+# External PostgreSQL connection settings (derived from inventory 'deploys.Backstage.postgresql')
+backstage_pg_host: "{{ _backstage_cfg.postgresql.host }}"
+backstage_pg_port: "{{ _backstage_cfg.postgresql.port }}"
+backstage_pg_database: "{{ _backstage_cfg.postgresql.database }}"
+backstage_pg_user: "{{ _backstage_cfg.postgresql.user }}"
+backstage_pg_sslmode: "{{ _backstage_cfg.postgresql.sslmode }}"
+backstage_pg_password: "{{ vault_backstage_pg_password | default('') }}"
+
+# Optional backend auth signing secret (auto-generated & persisted in K8s Secret if omitted)
+backstage_backend_secret: "{{ vault_backstage_backend_secret | default('') }}"
+
+# Local PostgreSQL automation (only runs when postgresql.host points to this host; leaves PostgreSQL role untouched)
+backstage_manage_local_postgres_db: true
+backstage_pod_network_cidr: "{{ kubernetes_pod_network_cidr | default('10.244.0.0/16') }}"
+backstage_pg_hba_auth_method: "scram-sha-256"
+backstage_pg_service_name: "postgresql"
+backstage_configure_pg_firewall: true
+
+# HomeLab Private Root CA trust inside Backstage (NODE_EXTRA_CA_CERTS)
+backstage_ca_cert_file: "/etc/kubernetes/homelab-root-ca.crt"
+backstage_ca_secret_name: "{{ backstage_name }}-custom-cacert"
+
+# Authentication providers: GitLab CE OAuth + Keycloak OIDC (AD Federation)
+backstage_allow_guest_auth: "{{ _backstage_cfg.auth.allow_guest }}"
+
+backstage_gitlab_auth_enabled: "{{ _backstage_cfg.auth.gitlab_enabled }}"
+backstage_gitlab_namespace: "gitlab"
+backstage_gitlab_deployment: "gitlab"
+backstage_gitlab_oauth_app_name: "Backstage"
+backstage_gitlab_client_id: "{{ vault_backstage_gitlab_client_id | default('') }}"
+backstage_gitlab_client_secret: "{{ vault_backstage_gitlab_client_secret | default('') }}"
+
+backstage_oidc_auth_enabled: "{{ _backstage_cfg.auth.oidc_enabled }}"
+backstage_oidc_keycloak_namespace: "keycloak"
+backstage_oidc_keycloak_secret_name: "keycloak-backstage-oidc"
+backstage_oidc_metadata_url: "https://keycloak.{{ domain }}/realms/homelab/.well-known/openid-configuration"
+backstage_oidc_client_id: "backstage"
+backstage_oidc_client_secret: "{{ vault_backstage_oidc_client_secret | default('') }}"
+
+# Backstage RBAC Admin configuration (enables Administration -> RBAC UI)
+backstage_rbac_enabled: "{{ _backstage_cfg.rbac.enabled }}"
+backstage_rbac_admin_users: "{{ _backstage_cfg.rbac.admin_users }}"
+
+# Backstage Kubernetes plugin configuration (read-only cluster view + HomeLab component catalog)
+backstage_kubernetes_enabled: "{{ _backstage_cfg.kubernetes.enabled }}"
+backstage_kubernetes_cluster_name: "{{ _backstage_cfg.kubernetes.cluster_name }}"
+backstage_kubernetes_cluster_title: "{{ _backstage_cfg.kubernetes.cluster_title }}"
+backstage_kubernetes_cluster_url: "{{ _backstage_cfg.kubernetes.cluster_url }}"
+backstage_kubernetes_dashboard_url: "{{ _backstage_cfg.kubernetes.dashboard_url }}"
+backstage_kubernetes_dashboard_app: "{{ _backstage_cfg.kubernetes.dashboard_app }}"
+backstage_kubernetes_skip_metrics_lookup: "{{ _backstage_cfg.kubernetes.skip_metrics_lookup }}"
+backstage_kubernetes_catalog_components_enabled: "{{ _backstage_cfg.kubernetes.catalog_components_enabled }}"
+backstage_kubernetes_sa_name: "{{ backstage_name }}-k8s-reader"
+
+# Kubernetes control-plane detection paths (kubeadm master)
+backstage_kubeconfig: "/etc/kubernetes/admin.conf"
+backstage_apiserver_manifest: "/etc/kubernetes/manifests/kube-apiserver.yaml"

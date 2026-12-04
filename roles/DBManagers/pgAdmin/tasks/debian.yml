@@ -1,0 +1,44 @@
+---
+- name: Ensure /etc/apt/keyrings directory exists
+  ansible.builtin.file:
+    path: /etc/apt/keyrings
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Download official pgAdmin 4 APT signing key
+  ansible.builtin.get_url:
+    url: "{{ _pgadmin_cfg.repository.gpg_key_url }}"
+    dest: /etc/apt/keyrings/pgadmin4.asc
+    owner: root
+    group: root
+    mode: "0644"
+    force: true
+  register: _pgadmin_gpg_key
+
+- name: Remove legacy pgAdmin 4 .list repository file if present
+  ansible.builtin.file:
+    path: /etc/apt/sources.list.d/pgadmin4.list
+    state: absent
+
+- name: Determine pgAdmin 4 APT codename for this Debian/Ubuntu release
+  ansible.builtin.set_fact:
+    _pgadmin_apt_codename: "{{ ansible_facts['distribution_release'] }}"
+
+- name: Add official pgAdmin 4 DEB822 repository
+  ansible.builtin.deb822_repository:
+    name: pgadmin4
+    types: deb
+    uris: "{{ _pgadmin_cfg.repository.apt_base_url }}/{{ _pgadmin_apt_codename }}"
+    suites: pgadmin4
+    components: main
+    architectures: amd64
+    signed_by: /etc/apt/keyrings/pgadmin4.asc
+    state: present
+  register: _pgadmin_deb_repo
+
+- name: Update APT cache after configuring pgAdmin 4 repository
+  ansible.builtin.apt:
+    update_cache: true
+  when: _pgadmin_deb_repo.changed or _pgadmin_gpg_key.changed

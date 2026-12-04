@@ -1,0 +1,31 @@
+---
+# Resolve this Domain Controller's primary network from inventory 'nics' / 'attached_networks' (inventory prevails)
+_win_dhcp_net_name: >-
+  {{
+    (nics.values() | list | first).source
+    if (nics is defined and nics is mapping and (nics | length > 0))
+    else ((attached_networks | default([]) | first) | default((networks.keys() | list | first), true))
+  }}
+_win_dhcp_net: "{{ networks[_win_dhcp_net_name] }}"
+
+# DHCP IPv4 scope and options derived from global inventory 'domain' and 'networks'
+win_dhcp_scope_name: "HomeLab {{ _win_dhcp_net_name }} Network"
+win_dhcp_scope_description: "Managed by Ansible from inventory networks.{{ _win_dhcp_net_name }}"
+win_dhcp_scope_id: "{{ _win_dhcp_net.base }}"
+win_dhcp_subnet_mask: "{{ _win_dhcp_net.netmask }}"
+win_dhcp_start_range: "{{ _win_dhcp_net.dhcp.pool.start }}"
+win_dhcp_end_range: "{{ _win_dhcp_net.dhcp.pool.end }}"
+win_dhcp_lease_duration: "8.00:00:00"
+
+# Scope Options
+# Option 3: Default Gateway (Router)
+win_dhcp_router: "{{ _win_dhcp_net.gateway }}"
+# Option 6: DNS Servers (advertise ONLY internal Windows DNS; Windows DNS forwards external lookups)
+win_dhcp_dns_servers:
+  - "{{ _win_dhcp_net.dns.primary }}"
+# Option 15: DNS Domain Name
+win_dhcp_dns_domain: "{{ domain }}"
+
+# Allow automatic reboot if installing the DHCP feature requires one
+win_dhcp_reboot: true
+win_dhcp_reboot_timeout: 600

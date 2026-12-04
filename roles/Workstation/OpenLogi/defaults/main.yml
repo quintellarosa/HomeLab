@@ -1,0 +1,12 @@
+---
+# GitHub repository for OpenLogi releases (https://github.com/AprilNEA/OpenLogi)
+openlogi_repo: "AprilNEA/OpenLogi"
+
+# Target release tag ("latest" auto-resolves the newest GitHub release, or pin e.g. "v0.9.0")
+openlogi_version: "latest"
+
+# Enable and start the per-user background agent (openlogi-agent.service)
+openlogi_enable_agent: true
+
+# Desktop user whose active systemd user session should start openlogi-agent immediately
+openlogi_user: "{{ target_user | default(lookup('ansible.builtin.env', 'SUDO_USER') or lookup('ansible.builtin.env', 'USER'), true) }}"

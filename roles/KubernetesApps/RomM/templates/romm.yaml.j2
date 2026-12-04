@@ -1,0 +1,279 @@
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ romm_name }}-config
+  namespace: {{ romm_namespace }}
+data:
+  config.yml: |
+{% if (romm_folder_structure | upper) == 'B' %}
+    filesystem:
+      structure:
+        default: "{platform}/roms/{game}"
+        firmware: "{platform}/bios"
+{% else %}
+    filesystem:
+      structure:
+        default: "roms/{platform}/{game}"
+        firmware: "bios/{platform}"
+{% endif %}
+{% if (romm_excluded_platforms | default([]) | length) > 0 %}
+    exclude:
+      platforms:
+{%   for _plat in romm_excluded_platforms %}
+        - "{{ _plat }}"
+{%   endfor %}
+{% endif %}
+{% if (romm_platform_bindings | default({}) | length) > 0 %}
+    system:
+      platforms:
+{%   for _folder, _slug in romm_platform_bindings.items() %}
+        "{{ _folder }}": "{{ _slug }}"
+{%   endfor %}
+{% endif %}
+---
+{% if (romm_library_host_path | default('') | length) == 0 %}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ romm_name }}-library
+  namespace: {{ romm_namespace }}
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: {{ romm_library_pvc_size }}
+---
+{% endif %}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ romm_name }}-resources
+  namespace: {{ romm_namespace }}
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: {{ romm_resources_pvc_size }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ romm_name }}-assets
+  namespace: {{ romm_namespace }}
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: {{ romm_assets_pvc_size }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ romm_name }}-config
+  namespace: {{ romm_namespace }}
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: {{ romm_config_pvc_size }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ romm_name }}-redis-data
+  namespace: {{ romm_namespace }}
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: {{ romm_redis_pvc_size }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ romm_name }}
+  namespace: {{ romm_namespace }}
+  labels:
+    app: {{ romm_name }}
+spec:
+  replicas: 1
+  revisionHistoryLimit: 2
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: {{ romm_name }}
+  template:
+    metadata:
+      labels:
+        app: {{ romm_name }}
+    spec:
+      enableServiceLinks: false
+{% if _romm_ca_cert_stat.stat.exists | default(false) %}
+      initContainers:
+        - name: build-ca-bundle
+          image: {{ romm_image }}
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/sh
+            - -c
+            - >-
+              cat /etc/ssl/certs/ca-certificates.crt /etc/romm-ca/homelab-root-ca.crt
+              > /etc/romm-ca-bundle/ca-certificates.crt
+          volumeMounts:
+            - name: homelab-ca
+              mountPath: /etc/romm-ca
+              readOnly: true
+            - name: ca-bundle
+              mountPath: /etc/romm-ca-bundle
+{% endif %}
+      containers:
+        - name: romm
+          image: {{ romm_image }}
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: {{ romm_port }}
+          envFrom:
+            - secretRef:
+                name: {{ romm_name }}-secrets
+          env:
+            - name: TZ
+              value: "{{ romm_timezone }}"
+            - name: ROMM_PORT
+              value: "{{ romm_port }}"
+            - name: ROMM_BASE_URL
+              value: "https://{{ romm_hostname }}"
+            - name: ROMM_DB_DRIVER
+              value: "postgresql"
+            - name: HASHEOUS_API_ENABLED
+              value: "{{ 'true' if (romm_hasheous_api_enabled | bool) else 'false' }}"
+            - name: DISABLE_USERPASS_LOGIN
+              value: "{{ 'true' if (romm_disable_userpass_login | bool) else 'false' }}"
+{% if _romm_ca_cert_stat.stat.exists | default(false) %}
+            - name: REQUESTS_CA_BUNDLE
+              value: "/etc/ssl/certs/ca-certificates.crt"
+            - name: CURL_CA_BUNDLE
+              value: "/etc/ssl/certs/ca-certificates.crt"
+{% endif %}
+          volumeMounts:
+            - name: library
+              mountPath: /romm/library
+            - name: resources
+              mountPath: /romm/resources
+            - name: assets
+              mountPath: /romm/assets
+            - name: config
+              mountPath: /romm/config
+            - name: romm-config-file
+              mountPath: /romm/config/config.yml
+              subPath: config.yml
+              readOnly: true
+            - name: redis-data
+              mountPath: /redis-data
+{% if _romm_ca_cert_stat.stat.exists | default(false) %}
+            - name: ca-bundle
+              mountPath: /etc/ssl/certs/ca-certificates.crt
+              subPath: ca-certificates.crt
+              readOnly: true
+{% endif %}
+          startupProbe:
+            httpGet:
+              path: /api/heartbeat
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 30
+          readinessProbe:
+            httpGet:
+              path: /api/heartbeat
+              port: http
+            periodSeconds: 15
+            timeoutSeconds: 5
+            failureThreshold: 6
+          livenessProbe:
+            httpGet:
+              path: /api/heartbeat
+              port: http
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 6
+      volumes:
+{% if (romm_library_host_path | default('') | length) > 0 %}
+        - name: library
+          hostPath:
+            path: "{{ romm_library_host_path }}"
+            type: DirectoryOrCreate
+{% else %}
+        - name: library
+          persistentVolumeClaim:
+            claimName: {{ romm_name }}-library
+{% endif %}
+        - name: resources
+          persistentVolumeClaim:
+            claimName: {{ romm_name }}-resources
+        - name: assets
+          persistentVolumeClaim:
+            claimName: {{ romm_name }}-assets
+        - name: config
+          persistentVolumeClaim:
+            claimName: {{ romm_name }}-config
+        - name: romm-config-file
+          configMap:
+            name: {{ romm_name }}-config
+        - name: redis-data
+          persistentVolumeClaim:
+            claimName: {{ romm_name }}-redis-data
+{% if _romm_ca_cert_stat.stat.exists | default(false) %}
+        - name: homelab-ca
+          secret:
+            secretName: {{ romm_ca_secret_name }}
+        - name: ca-bundle
+          emptyDir: {}
+{% endif %}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ romm_name }}
+  namespace: {{ romm_namespace }}
+spec:
+  type: ClusterIP
+  selector:
+    app: {{ romm_name }}
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ romm_name }}-ingress
+  namespace: {{ romm_namespace }}
+  annotations:
+    cert-manager.io/cluster-issuer: {{ romm_cert_manager_issuer }}
+spec:
+  ingressClassName: {{ romm_ingress_class_name }}
+  tls:
+    - hosts:
+        - {{ romm_hostname }}
+      secretName: {{ romm_tls_secret_name }}
+  rules:
+    - host: {{ romm_hostname }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ romm_name }}
+                port:
+                  number: 80

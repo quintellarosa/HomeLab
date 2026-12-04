@@ -1,0 +1,36 @@
+---
+# Object-like role defaults recursively overridden by inventory 'pgadmin' (inventory prevails)
+pgadmin_defaults:
+  # Installation mode: 'desktop' (pgadmin4-desktop), 'web' (pgadmin4-web), or 'both' (pgadmin4)
+  mode: "desktop"
+  # Package state: 'latest' ensures the newest pgAdmin 4 release from the official repo
+  state: "latest"
+  repository:
+    gpg_key_url: "https://www.pgadmin.org/static/packages_pgadmin_org.pub"
+    apt_base_url: "https://ftp.postgresql.org/pub/pgadmin/pgadmin4/apt"
+    yum_base_url: "https://ftp.postgresql.org/pub/pgadmin/pgadmin4/yum"
+  # AppArmor profile for NW.js/Chromium runtime on Ubuntu 24.04+ unprivileged userns
+  apparmor:
+    enabled: true
+    desktop_binary: "/usr/pgadmin4/runtime/pgAdmin4"
+  # Fallback Python venv directory for SUSE (no official upstream Zypper repository)
+  suse:
+    venv_dir: "/opt/pgadmin4"
+
+_pgadmin_cfg: >-
+  {{
+    pgadmin_defaults
+    | combine(
+        (pgadmin | default({}))
+        if (pgadmin is defined and pgadmin is mapping)
+        else {},
+        recursive=True
+      )
+  }}
+
+_pgadmin_package_map:
+  desktop: "pgadmin4-desktop"
+  web: "pgadmin4-web"
+  both: "pgadmin4"
+
+_pgadmin_package: "{{ _pgadmin_package_map[_pgadmin_cfg.mode | lower] | default('pgadmin4-desktop') }}"

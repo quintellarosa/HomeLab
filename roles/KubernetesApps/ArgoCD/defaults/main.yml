@@ -1,0 +1,70 @@
+---
+# Object-like role defaults recursively overridden by inventory 'deploys.ArgoCD' (inventory prevails)
+argocd_deploy_defaults:
+  version: "v3.6.3"
+  namespace: "argocd"
+  hostname: "argocd.{{ domain }}"
+  oidc:
+    enabled: true
+    realm: "homelab"
+    client_id: "argocd"
+  rbac:
+    default_policy: "role:readonly"
+    admin_subjects:
+      - "administrator"
+      - "admin"
+
+_argocd_cfg: >-
+  {{
+    argocd_deploy_defaults
+    | combine(
+        (deploys.ArgoCD | default({}))
+        if (deploys is defined and deploys is mapping and deploys.ArgoCD is defined and deploys.ArgoCD is mapping)
+        else {},
+        recursive=True
+      )
+  }}
+
+# Argo CD (Kubernetes-native GitOps continuous delivery)
+argocd_version: "{{ _argocd_cfg.version }}"
+argocd_namespace: "{{ _argocd_cfg.namespace }}"
+argocd_manifest_dir: "/etc/kubernetes/argocd"
+argocd_manifest_url: "https://raw.githubusercontent.com/argoproj/argo-cd/{{ argocd_version }}/manifests/install.yaml"
+argocd_manifest_file: "{{ argocd_manifest_dir }}/install-{{ argocd_version }}.yaml"
+
+# Optional matching Argo CD CLI installation on the workstation
+argocd_install_cli: true
+argocd_cli_bin_path: "/usr/local/bin/argocd"
+
+# Web UI / CLI & TLS settings (follows global inventory 'domain')
+argocd_hostname: "{{ _argocd_cfg.hostname }}"
+argocd_gitlab_hostname: "gitlab.{{ domain }}"
+argocd_keycloak_hostname: "keycloak.{{ domain }}"
+argocd_ingress_class_name: "cilium"
+argocd_cert_manager_issuer: "homelab-ca"
+argocd_tls_secret_name: "argocd-tls-secret"
+
+# Local admin password (from vault/vault.yml -> vault_argocd_admin_password)
+argocd_admin_password: "{{ vault_argocd_admin_password | default('') }}"
+
+# HomeLab Private Root CA trust (for GitLab HTTPS repos & Keycloak OIDC)
+argocd_ca_cert_file: "/etc/kubernetes/homelab-root-ca.crt"
+argocd_trusted_tls_hosts:
+  - "{{ argocd_gitlab_hostname }}"
+  - "{{ argocd_keycloak_hostname }}"
+
+# Automatic Keycloak OIDC SSO integration (reuses HomeLab realm & AD federation when Keycloak is deployed)
+argocd_oidc_enabled: "{{ _argocd_cfg.oidc.enabled }}"
+argocd_oidc_keycloak_realm: "{{ _argocd_cfg.oidc.realm }}"
+argocd_oidc_keycloak_admin_user: "admin"
+argocd_oidc_keycloak_admin_password: "{{ vault_keycloak_admin_password | default('') }}"
+argocd_oidc_client_id: "{{ _argocd_cfg.oidc.client_id }}"
+argocd_oidc_client_secret: "{{ vault_argocd_oidc_client_secret | default('') }}"
+
+# Argo CD RBAC configuration (grants role:admin to listed OIDC usernames/groups)
+argocd_rbac_default_policy: "{{ _argocd_cfg.rbac.default_policy }}"
+argocd_rbac_admin_subjects: "{{ _argocd_cfg.rbac.admin_subjects }}"
+
+# Kubernetes control-plane detection paths (kubeadm master)
+argocd_kubeconfig: "/etc/kubernetes/admin.conf"
+argocd_apiserver_manifest: "/etc/kubernetes/manifests/kube-apiserver.yaml"

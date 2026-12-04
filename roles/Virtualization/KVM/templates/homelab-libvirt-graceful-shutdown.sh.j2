@@ -1,0 +1,45 @@
+#!/bin/sh
+# Managed by Ansible (KVM role)
+# Gracefully shuts down all running libvirt VMs on host poweroff/reboot.
+# Tries QEMU Guest Agent first (--mode agent, works even on locked Windows Server DCs),
+# then falls back to ACPI power button (--mode acpi).
+set -u
+
+URI="qemu:///system"
+TIMEOUT={{ kvm_graceful_shutdown_timeout | int }}
+
+if ! command -v virsh >/dev/null 2>&1; then
+  exit 0
+fi
+
+RUNNING="$(virsh -c "$URI" list --name --state-running 2>/dev/null | sed '/^$/d')"
+if [ -z "$RUNNING" ]; then
+  echo "homelab-libvirt-graceful-shutdown: no running VMs."
+  exit 0
+fi
+
+echo "$RUNNING" | while IFS= read -r vm; do
+  [ -n "$vm" ] || continue
+  if virsh -c "$URI" shutdown --mode agent "$vm" >/dev/null 2>&1; then
+    echo "homelab-libvirt-graceful-shutdown: requested guest-agent shutdown for '$vm'."
+  elif virsh -c "$URI" shutdown --mode acpi "$vm" >/dev/null 2>&1; then
+    echo "homelab-libvirt-graceful-shutdown: guest agent unavailable; requested ACPI shutdown for '$vm'."
+  else
+    echo "homelab-libvirt-graceful-shutdown: warning — failed to send shutdown signal to '$vm'."
+  fi
+done
+
+ELAPSED=0
+while [ "$ELAPSED" -lt "$TIMEOUT" ]; do
+  STILL_RUNNING="$(virsh -c "$URI" list --name --state-running 2>/dev/null | sed '/^$/d')"
+  if [ -z "$STILL_RUNNING" ]; then
+    echo "homelab-libvirt-graceful-shutdown: all VMs shut down cleanly in ${ELAPSED}s."
+    exit 0
+  fi
+  sleep 2
+  ELAPSED=$((ELAPSED + 2))
+done
+
+REMAINING="$(virsh -c "$URI" list --name --state-running 2>/dev/null | sed '/^$/d' | tr '\n' ' ')"
+echo "homelab-libvirt-graceful-shutdown: timeout (${TIMEOUT}s) reached; still running: ${REMAINING}"
+exit 0

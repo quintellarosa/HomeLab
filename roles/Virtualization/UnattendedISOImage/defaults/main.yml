@@ -1,0 +1,53 @@
+---
+# Unattended OS ISO Builder (Windows, RedHat/Alma/Rocky/Fedora Kickstart, Ubuntu Autoinstall)
+unattended_iso_owner: "{{ target_user | default(lookup('ansible.builtin.env', 'SUDO_USER') or lookup('ansible.builtin.env', 'USER'), true) }}"
+
+# Root ISO directory organized as:
+#   <base_dir>/<Manufacturer>/<Product>/<Family>/<Version>/<Architecture>/
+unattended_iso_base_dir: "{{ iso_images.base_dir | default('/home/' ~ unattended_iso_owner ~ '/ISO') }}"
+unattended_iso_work_dir: "/var/tmp/homelab-unattended-iso"
+
+# Overwrite existing '* - unattended.iso' images even when one already exists in the folder
+force: false
+
+# Hierarchical filters: omit or set to '*' to process all matching images (case-insensitive)
+manufacturer: "*"
+product: "*"
+family: "*"
+version: "*"
+architecture: "*"
+edition: "*"
+
+# Public ISO auto-download (downloads source ISO into the entry's folder when URL is defined and no source ISO exists)
+unattended_iso_auto_download: true
+
+# VirtIO Windows driver ISO (auto-downloaded and cached at <base_dir>/Microsoft/Windows/virtio-win.iso)
+unattended_iso_include_virtio: true
+unattended_iso_virtio_url: "{{ iso_images.catalog.Microsoft.Windows.virtio_win_url | default('https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/virtio-win.iso') }}"
+unattended_iso_virtio_cache_file: "{{ unattended_iso_base_dir }}/{{ iso_images.catalog.Microsoft.Windows.virtio_win_path | default('Microsoft/Windows/virtio-win.iso') }}"
+
+# Shared baseline guest settings baked into unattended ISOs
+unattended_iso_linux_user: "{{ unattended_iso_owner }}"
+unattended_iso_linux_password: "{{ vault_vm_linux_password | default('') }}"
+unattended_iso_windows_admin_password: "{{ vault_vm_windows_admin_password | default('') }}"
+unattended_iso_ssh_pubkey_path: "/home/{{ unattended_iso_owner }}/.ssh/id_ed25519.pub"
+unattended_iso_timezone: "America/Sao_Paulo"
+unattended_iso_windows_timezone: "E. South America Standard Time"
+unattended_iso_locale: "en_US.UTF-8"
+unattended_iso_windows_locale: "en-US"
+unattended_iso_keyboard_layout: "us"
+
+# Cross-distro ISO tooling packages (Debian, RedHat, SUSE)
+unattended_iso_packages_by_family:
+  Debian:
+    - xorriso
+    - libosinfo-bin
+    - util-linux
+  RedHat:
+    - xorriso
+    - libosinfo
+    - util-linux
+  Suse:
+    - xorriso
+    - libosinfo
+    - util-linux

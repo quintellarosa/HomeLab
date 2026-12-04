@@ -1,0 +1,37 @@
+---
+# Object-like role defaults recursively overridden by inventory 'deploys.HubbleUI' (inventory prevails)
+hubble_ui_deploy_defaults:
+  name: "hubble-ui"
+  namespace: "kube-system"
+  hostname: "hubble.{{ domain }}"
+  service_name: "hubble-ui"
+  service_port: 80
+
+_hubble_ui_cfg: >-
+  {{
+    hubble_ui_deploy_defaults
+    | combine(
+        (deploys.HubbleUI | default({}))
+        if (deploys is defined and deploys is mapping and deploys.HubbleUI is defined and deploys.HubbleUI is mapping)
+        else {},
+        recursive=True
+      )
+  }}
+
+# Cilium Hubble UI settings
+hubble_ui_name: "{{ _hubble_ui_cfg.name }}"
+hubble_ui_namespace: "{{ _hubble_ui_cfg.namespace }}"
+hubble_ui_hostname: "{{ _hubble_ui_cfg.hostname }}"
+hubble_ui_service_name: "{{ _hubble_ui_cfg.service_name }}"
+hubble_ui_service_port: "{{ _hubble_ui_cfg.service_port }}"
+hubble_ui_manifest_dir: "/etc/kubernetes/hubble-ui"
+hubble_ui_cilium_cli: "/usr/local/bin/cilium"
+
+# Ingress & TLS settings (follows global inventory 'domain')
+hubble_ui_ingress_class_name: "cilium"
+hubble_ui_cert_manager_issuer: "homelab-ca"
+hubble_ui_tls_secret_name: "{{ hubble_ui_name }}-tls-secret"
+
+# Kubernetes control-plane detection paths (kubeadm master)
+hubble_ui_kubeconfig: "/etc/kubernetes/admin.conf"
+hubble_ui_apiserver_manifest: "/etc/kubernetes/manifests/kube-apiserver.yaml"

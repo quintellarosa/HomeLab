@@ -1,0 +1,72 @@
+---
+# Object-like role defaults recursively overridden by inventory 'deploys.Crossplane' (inventory prevails)
+crossplane_deploy_defaults:
+  version: "2.5.0"
+  namespace: "crossplane-system"
+  release_name: "crossplane"
+  replicas: 1
+  revision_history_limit: 2
+  rbac_manager:
+    deploy: true
+    replicas: 1
+    revision_history_limit: 2
+  webhooks:
+    enabled: true
+  usages:
+    enabled: true
+  args: []
+  providers: []
+  functions: []
+  configurations: []
+  install_cli: true
+
+_crossplane_cfg: >-
+  {{
+    crossplane_deploy_defaults
+    | combine(
+        (deploys.Crossplane | default({}))
+        if (deploys is defined and deploys is mapping and deploys.Crossplane is defined and deploys.Crossplane is mapping)
+        else {},
+        recursive=True
+      )
+  }}
+
+# Crossplane control plane release settings
+crossplane_version: "{{ _crossplane_cfg.version | regex_replace('^v', '') }}"
+crossplane_namespace: "{{ _crossplane_cfg.namespace }}"
+crossplane_release_name: "{{ _crossplane_cfg.release_name }}"
+crossplane_chart_repo_name: "crossplane-stable"
+crossplane_chart_repo_url: "https://charts.crossplane.io/stable"
+crossplane_manifest_dir: "/etc/kubernetes/crossplane"
+crossplane_values_file: "{{ crossplane_manifest_dir }}/values.yaml"
+crossplane_wait_timeout: "5m"
+
+# Workload placement & lifecycle
+crossplane_replicas: "{{ _crossplane_cfg.replicas | int }}"
+crossplane_revision_history_limit: "{{ _crossplane_cfg.revision_history_limit | int }}"
+crossplane_rbac_manager_deploy: "{{ _crossplane_cfg.rbac_manager.deploy | bool }}"
+crossplane_rbac_manager_replicas: "{{ _crossplane_cfg.rbac_manager.replicas | int }}"
+crossplane_rbac_manager_revision_history_limit: "{{ _crossplane_cfg.rbac_manager.revision_history_limit | int }}"
+crossplane_webhooks_enabled: "{{ _crossplane_cfg.webhooks.enabled | bool }}"
+crossplane_usages_enabled: "{{ _crossplane_cfg.usages.enabled | bool }}"
+crossplane_args: "{{ _crossplane_cfg.args }}"
+
+# Optional Crossplane packages (Providers, Functions, Configurations) declared in inventory
+crossplane_provider_packages: "{{ _crossplane_cfg.providers }}"
+crossplane_function_packages: "{{ _crossplane_cfg.functions }}"
+crossplane_configuration_packages: "{{ _crossplane_cfg.configurations }}"
+
+# HomeLab Private Root CA bundle for pulling packages from internal HTTPS registries
+crossplane_ca_cert_file: "/etc/kubernetes/homelab-root-ca.crt"
+crossplane_ca_configmap_name: "homelab-ca-bundle"
+crossplane_ca_configmap_key: "ca.crt"
+
+# Helm & Crossplane CLI installation on the control-plane host
+crossplane_helm_version: "v4.3.2"
+crossplane_helm_bin_path: "/usr/local/bin/helm"
+crossplane_install_cli: "{{ _crossplane_cfg.install_cli | bool }}"
+crossplane_cli_bin_path: "/usr/local/bin/crossplane"
+
+# Kubernetes control-plane detection paths (kubeadm master)
+crossplane_kubeconfig: "/etc/kubernetes/admin.conf"
+crossplane_apiserver_manifest: "/etc/kubernetes/manifests/kube-apiserver.yaml"

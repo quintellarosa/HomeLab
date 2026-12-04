@@ -1,7 +1,20 @@
 all:
+
   vars:
 
+    ##################################################
+    ##                    Domain                    ##
+    ##################################################
+
     domain: "quintellarosa.home"
+    # In AWX, pass target_user in Inventory Vars (with Overwrite Variables off) or Job Template Extra Vars.
+    # Falls back to ansible_user (AWX Machine Credential) and then local SUDO_USER/USER for CLI runs.
+    target_user: "{{ ansible_user | default(lookup('ansible.builtin.env', 'SUDO_USER') or lookup('ansible.builtin.env', 'USER'), true) }}"
+
+
+    ##################################################
+    ##                    Network                   ##
+    ##################################################
 
     networks:
 
@@ -42,53 +55,358 @@ all:
             start: "192.168.2.240"
             end: "192.168.2.250"
 
+    iso_images:
+      base_dir: "/home/{{ target_user }}/ISO"
+      catalog:
+        Microsoft:
+          Windows:
+            virtio_win_url: "https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/virtio-win.iso"
+            virtio_win_path: "Microsoft/Windows/virtio-win.iso"
+            Server:
+              "2025":
+                x86:
+                  source_globs:
+                    - "*Windows*Server*2025*.iso"
+                    - "*26100*SERVER*.iso"
+                    - "*SERVER_EVAL*x64*.iso"
+                  label_regex: "^(SSS_X64FREE|SERVER_EVAL_X64FRE).*"
+                  editions:
+                    Standard:
+                      builder: "windows"
+                      wim_image_name: "Windows Server 2025 SERVERSTANDARD"
+                      wim_index: 2
+                      virtio_os_dir: "2k25"
+                    Datacenter:
+                      builder: "windows"
+                      wim_image_name: "Windows Server 2025 SERVERDATACENTER"
+                      wim_index: 4
+                      virtio_os_dir: "2k25"
+            Desktop:
+              "11":
+                x86:
+                  source_globs:
+                    - "*Windows*11*.iso"
+                    - "*Win11*x64*.iso"
+                  label_regex: "^(CCCOMA_X64FRE|ESD-ISO).*"
+                  editions:
+                    Pro:
+                      builder: "windows"
+                      wim_image_name: "Windows 11 Pro"
+                      wim_index: 6
+                      virtio_os_dir: "w11"
+        Red Hat:
+          Enterprise Linux:
+            Server:
+              "10":
+                x86:
+                  builder: "kickstart"
+                  output_prefix: "Red Hat Enterprise Linux"
+                  source_globs:
+                    - "*RedHat*10*.iso"
+                    - "*rhel-10*-x86_64-dvd.iso"
+                  label_regex: "^RHEL-10-.*"
+              "9":
+                x86:
+                  builder: "kickstart"
+                  output_prefix: "Red Hat Enterprise Linux"
+                  source_globs:
+                    - "*RedHat*9*.iso"
+                    - "*rhel-9*-x86_64-dvd.iso"
+                  label_regex: "^RHEL-9-.*"
+          Fedora:
+            Desktop:
+              "45":
+                x86:
+                  builder: "kickstart"
+                  source_globs:
+                    - "*Fedora*45*.iso"
+                    - "*Fedora-Workstation-Live-45*.iso"
+                  label_regex: "^Fedora-WS-Live-45.*"
+            Server:
+              "45":
+                x86:
+                  builder: "kickstart"
+                  source_globs:
+                    - "*Fedora-Server*45*.iso"
+                  label_regex: "^Fedora-S-dvd-x86_64-45.*"
+        AlmaLinux.org:
+          Alma Linux:
+            Server:
+              "10":
+                x86:
+                  builder: "kickstart"
+                  source_globs:
+                    - "*Alma*10*.iso"
+                    - "*AlmaLinux-10*-x86_64-dvd.iso"
+                  label_regex: "^AlmaLinux-10-.*"
+        RockyLinux.org:
+          Rocky Linux:
+            Server:
+              "10":
+                x86:
+                  builder: "kickstart"
+                  source_globs:
+                    - "*Rocky*10*.iso"
+                    - "*Rocky-10*-x86_64-dvd.iso"
+                  label_regex: "^Rocky-10-.*"
+        Canonical:
+          Ubuntu:
+            Desktop:
+              "26":
+                x86:
+                  builder: "autoinstall"
+                  releases:
+                    "26.04":
+                      source_globs:
+                        - "*[Uu]buntu*26.04*[Dd]esktop*.iso"
+                      label_regex: "^Ubuntu 26\\.04.*amd64$"
+                      url: ""
+                    "26.10":
+                      source_globs:
+                        - "*[Uu]buntu*26.10*[Dd]esktop*.iso"
+                      label_regex: "^Ubuntu 26\\.10.*amd64$"
+                      url: ""
+            Server:
+              "26":
+                x86:
+                  builder: "autoinstall"
+                  releases:
+                    "26.04":
+                      source_globs:
+                        - "*[Uu]buntu*[Ss]erver*26.04*.iso"
+                        - "*ubuntu-26.04*-live-server-amd64.iso"
+                      label_regex: "^Ubuntu-Server 26\\.04.*amd64$"
+                      url: "https://releases.ubuntu.com/26.04/ubuntu-26.04.1-live-server-amd64.iso"
+                    "26.10":
+                      source_globs:
+                        - "*[Uu]buntu*[Ss]erver*26.10*.iso"
+                        - "*ubuntu-26.10*-live-server-amd64.iso"
+                      label_regex: "^Ubuntu-Server 26\\.10.*amd64$"
+                      url: ""
+
   children:
 
-    Workstations:
+    ##################################################
+    ##                Physical Machines             ##
+    ##################################################
+
+    PhysicalMachines:
+    
+      vars:
+        
+        virtual: false
+
+      hosts:
+        
+        DellPrecision7550:
+          nics:
+            nic01:
+              source: "lab01"
+              mac_address: "56:54:00:00:01:01"
+          os:
+            name: "Ubuntu"
+            version: "26.04"
+
+
+    ##################################################
+    ##                Virtual Machines              ##
+    ##################################################
+
+    VirtualMachines:
+
+      vars:
+
+        virtual: true
+
+      hosts:
+      
+        DomainController:
+          hypervisor: "DellPrecision7550"
+          start_on_host_boot: true
+          architecture:
+            name: x86_64
+            alias: amd64
+          cpu:
+            sockets: 1
+            cores: 2
+            threads: 2
+          ram:
+            amount: 8192
+            unit: MiB
+            shared: false
+          chipset: q35
+          firmware: 
+            type: UEFI
+            #path: /usr/share/OVMF/OVMF_CODE.fd            
+          pci:
+            device0: Samsung PM9A1
+            type: SSD
+            format: false
+          nics:
+            nic01:
+              source: "lab01"
+              device_model: e1000e
+              mac_address: "56:54:00:00:01:02"
+          os:
+            manufacturer: "Microsoft"
+            name: "Windows"
+            family: "Server"
+            version: "2025"
+            edition: "Standard"
+            #iso: "Windows Server 2025 Standard x86 - unattended.iso"
+
+
+        # LclLnxLabIPAM01:
+        #   hypervisor: "DellPrecision7550"
+        #   start_on_host_boot: true
+        #   architecture:
+        #     name: x86_64
+        #     alias: amd64
+        #   cpu:
+        #     sockets: 1
+        #     cores: 2
+        #     threads: 2
+        #   ram:
+        #     amount: 4096
+        #     unit: MiB
+        #     shared: false
+        #   chipset: q35
+        #   firmware: 
+        #     type: UEFI
+        #   disks:
+        #     disk01:
+        #       size: 20
+        #       unit: GiB
+        #   nics:
+        #     nic01:
+        #       source: "lab01"
+        #       device_model: virtio-net-pci
+        #       mac_address: "56:54:00:00:01:03"
+        #   os:
+        #     manufacturer: "Red Hat"
+        #     name: "Enterprise Linux"
+        #     family: "Server"
+        #     version: "10"
+        #     iso: "Red Hat Enterprise Linux 10.3 x86 - unattended.iso"
+
+        # LclLnxLabPSQL01:
+        #   hypervisor: "DellPrecision7550"
+        #   start_on_host_boot: true
+        #   architecture:
+        #     name: x86_64
+        #     alias: amd64
+        #   cpu:
+        #     sockets: 1
+        #     cores: 2
+        #     threads: 2
+        #   ram:
+        #     amount: 4096
+        #     unit: MiB
+        #     shared: false
+        #   chipset: q35
+        #   firmware: 
+        #     type: UEFI
+        #   disks:
+        #     disk01:
+        #       size: 20
+        #       unit: GiB
+        #   nics:
+        #     nic01:
+        #       source: "lab01"
+        #       device_model: virtio-net-pci
+        #       mac_address: "56:54:00:00:01:15"
+        #   os:
+        #     manufacturer: "Red Hat"
+        #     name: "Enterprise Linux"
+        #     family: "Server"
+        #     version: "10"
+        #     iso: "Red Hat Enterprise Linux 10.3 x86 - unattended.iso"
+
+
+
+    ##################################################
+    ##                  Workstations                ##
+    ##################################################
+
+    UbuntuDesktops: # Ubuntu with Gnome
+
+      vars:
+        # Ubuntu 26.04 defaults /usr/bin/sudo to sudo-rs, which breaks password-based Ansible become.
+        # Derive from the target host's os metadata (not a controller fileglob) so both local CLI and AWX work,
+        # and Fedora/non-Ubuntu hosts cleanly fall back to 'sudo'.
+        ansible_become_exe: "{{ 'sudo.ws' if ((os.name | default('') | lower) == 'ubuntu' and ((os.version | default('0') | string).split('.')[0] | int) >= 26) else 'sudo' }}"
+
       hosts:
 
         DellPrecision7550:
-          virtual: false
-          ansible_connection: local
-          # Ubuntu 26.04 defaults /usr/bin/sudo to sudo-rs; use sudo.ws when present, standard sudo on RedHat/other distros.
-          ansible_become_exe: "{{ 'sudo.ws' if (lookup('ansible.builtin.fileglob', '/usr/bin/sudo.ws') | length > 0) else 'sudo' }}"
-          
-    Hypervisors:
+          # Local CLI uses 'local' (supports bare-metal catastrophe recovery before lab01/sshd exists);
+          # AWX automatically sets 'awx_job_id' and switches to SSH against the host's lab01 gateway IP.
+          ansible_host: "{{ networks.lab01.gateway }}"
+          ansible_connection: "{{ 'ssh' if (awx_job_id is defined) else 'local' }}"
+
+         
+    FedoraWorkstations: # Fedora with Gnome
+
+      hosts:
+        
+        DellPrecision7550:
+
+    LibvirtHypervisors:
       hosts:
 
         DellPrecision7550:
           create_networks:
             - "lab01"
-            
-    DomainControllers:
+
+
+    ##################################################
+    ##                    Servers                   ##
+    ##################################################
+
+    ## Ubuntu Servers (Ubuntu 26.04+ servers baked via UnattendedISOImage have NOPASSWD:ALL and switch /usr/bin/sudo -> sudo.ws;
+    ## EssentialTools also installs classic 'sudo' and sets update-alternatives to sudo.ws on Ubuntu 26+.)
+    UbuntuServers:
+      vars:
+        ansible_connection: ssh
+      hosts: {}
+
+    ## Windows Domain Services (DHCP, DNS and Active Directory)
+    WindowsDomainServices: 
       vars:
 
         ansible_connection: ssh
         ansible_shell_type: powershell
         ansible_user: Administrator
-        ansible_ssh_private_key_file: ~/.ssh/id_ed25519
+        # Local CLI uses ~/.ssh/id_ed25519; AWX injects the SSH key via its Machine Credential.
+        ansible_ssh_private_key_file: "{{ '' if (awx_job_id is defined) else '~/.ssh/id_ed25519' }}"
       
       hosts:
         
-        LclWinLabDomCtl:
-          virtual: true
-          ansible_host: "{{ networks[attached_networks[0]].dns.primary }}"
-          attached_networks:
-            - "lab01"
+        DomainController:
+          ansible_host: "{{ networks[nics.nic01.source].dns.primary }}"
 
+
+    ## PostgreSQL
     PostgreSQL:
       hosts:
 
+        DellPrecision7550:
+
         LclLnxLabPSQL01:
-          virtual: true
           ansible_host: "192.168.1.21"
-          attached_networks:
-            - "lab01"
 
-        LclLnxPrdPSQL01:
-          virtual: false
-          ansible_host: "192.168.0.21"
+    ## pgAdmin
+    pgAdmin:
+      hosts:
+        DellPrecision7550:
+          pgadmin:
+            mode: "desktop"
+            state: "latest"
+            apparmor:
+              enabled: true
+          
 
+    ## Kubernetes clusters
     KubernetesClusters:
       children:
 
@@ -98,104 +416,55 @@ all:
             attached_networks: ["lab01"]
             cni: "cilium"
             deploys:
+              AWX:
+                postgresql:
+                  host: "{{ networks.lab01.gateway }}"
+                  port: 5432
+                  sslmode: "prefer"
+                  database: "awx"
+                  user: "awx"
+              GitLab:
+                postgresql:
+                  host: "{{ networks.lab01.gateway }}"
+                  port: 5432
+                  sslmode: "prefer"
+                  database: "gitlabhq_production"
+                  user: "gitlab"
               Keycloak:
                 postgresql:
-                  host: "lcllnxlabpsql01.quintellarosa.home"
+                  host: "{{ networks.lab01.gateway }}"
                   port: 5432
                   sslmode: "prefer"
                   database: "keycloak"
                   user: "keycloak"
               Backstage:
                 postgresql:
-                  host: "lcllnxlabpsql01.quintellarosa.home"
+                  host: "{{ networks.lab01.gateway }}"
                   port: 5432
                   sslmode: "prefer"
                   database: "backstage"
                   user: "backstage"
-              AWX:
+                kubernetes:
+                  enabled: true
+              ArgoCD: {}
+              Crossplane: {}
+              Headlamp: {}
+              HubbleUI: {}
+              RomM:
                 postgresql:
-                  host: "lcllnxlabpsql01.quintellarosa.home"
+                  host: "{{ networks.lab01.gateway }}"
                   port: 5432
                   sslmode: "prefer"
-                  database: "awx"
-                  user: "awx"
+                  database: "romm"
+                  user: "romm"
+                library:
+                  host_path: "/home/{{ target_user }}/Google Drive/Games"
+                  folder_structure: "B"
           children:
             k8s_local_master:
               vars:
                 k8s_role: "master"
               hosts:
                 DellPrecision7550:
-
-        k8s_main:
-          vars:
-            k8s_cluster: "main"
-            attached_networks: ["lab01"]
-            cni: "cilium"
-            deploys:
-              Keycloak:
-                postgresql:
-                  host: "lcllnxlabpsql01.quintellarosa.home"
-                  port: 5432
-                  sslmode: "prefer"
-                  database: "keycloak"
-                  user: "keycloak"
-              Backstage:
-                postgresql:
-                  host: "lcllnxlabpsql01.quintellarosa.home"
-                  port: 5432
-                  sslmode: "prefer"
-                  database: "backstage"
-                  user: "backstage"
-              AWX:
-                postgresql:
-                  host: "lcllnxlabpsql01.quintellarosa.home"
-                  port: 5432
-                  sslmode: "prefer"
-                  database: "awx"
-                  user: "awx"
-          children:
-            k8s_main_masters:
-              vars:
-                k8s_role: "master"
-              hosts:
-                LclLnxLabK8sM01:
-                  virtual: true
-                  allow_running_pods: false
-                LclLnxLabK8sM02:
-                  virtual: true
-                  allow_running_pods: false
-                LclLnxLabK8sM03:
-                  virtual: true
-                  allow_running_pods: false
-            k8s_main_workers:
-              vars:
-                k8s_role: "worker"
-              hosts:
-                LclLnxLabK8sW01:
-                  virtual: true
-                LclLnxLabK8sW02:
-                  virtual: true
-                LclLnxLabK8sW03:
-                  virtual: true
-        
-        k8s_aws:
-          vars:
-            k8s_cluster: "aws"
-            attached_networks: ["lab02"]
-            cni: "calico"
-            deploys:
-              GitLab:
-                postgresql:
-                  host: "lcllnxprdpsql01.quintellarosa.home"
-                  port: 5432
-                  sslmode: "prefer"
-                  database: "gitlabhq_production"
-                  user: "gitlab"
-          children:
-            k8s_aws_masters:
-              vars:
-                k8s_role: "master"
-              hosts:
-                AWSLnxPrdK8sM01:
-                  virtual: false
                   allow_running_pods: true
+                  bind_to_interface: "lab01"

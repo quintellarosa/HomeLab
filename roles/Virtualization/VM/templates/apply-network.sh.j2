@@ -1,0 +1,136 @@
+#!/bin/sh
+# Managed by Ansible (VM role)
+# Applies inventory MAC-derived static IP (or DHCP when no MAC was specified) and hostname on Linux guests.
+# Works offline during Kickstart %post (NetworkManager keyfiles) and Ubuntu Autoinstall late-commands (Netplan),
+# as well as on live systems.
+set -eu
+
+VM_HOSTNAME="{{ _kvm_vm_plan.vm_name }}"
+VM_DOMAIN="{{ _kvm_vm_plan.domain }}"
+
+# 1. Configure system hostname
+if [ -n "$VM_HOSTNAME" ]; then
+  if [ -n "$VM_DOMAIN" ]; then
+    printf '%s.%s\n' "$VM_HOSTNAME" "$VM_DOMAIN" > /etc/hostname
+  else
+    printf '%s\n' "$VM_HOSTNAME" > /etc/hostname
+  fi
+  if command -v hostnamectl >/dev/null 2>&1; then
+    hostnamectl set-hostname "$(cat /etc/hostname)" 2>/dev/null || true
+  fi
+fi
+
+# 2. Configure NetworkManager keyfiles (RHEL, Alma, Rocky, Fedora, SUSE with NM)
+if [ -d /etc/NetworkManager/system-connections ] || command -v NetworkManager >/dev/null 2>&1; then
+  mkdir -p /etc/NetworkManager/system-connections
+  chmod 0755 /etc/NetworkManager/system-connections
+
+  # Remove generic installer DHCP profiles so MAC-bound profiles take precedence cleanly
+  for existing_conn in /etc/NetworkManager/system-connections/*.nmconnection; do
+    [ -f "$existing_conn" ] || continue
+    case "$(basename "$existing_conn")" in
+      homelab-*) ;;
+      *) rm -f "$existing_conn" ;;
+    esac
+  done
+
+{% for nic in _kvm_vm_plan.nics %}
+  cat <<'EOF' > "/etc/NetworkManager/system-connections/homelab-{{ nic.key }}.nmconnection"
+[connection]
+id=homelab-{{ nic.key }}
+type=ethernet
+autoconnect=true
+autoconnect-priority=100
+
+[ethernet]
+{% if nic.mac | length > 0 %}
+mac-address={{ nic.mac | upper }}
+{% endif %}
+
+[ipv4]
+{% if nic.mode == 'static' %}
+method=manual
+address1={{ nic.ip }}/{{ nic.prefix_length }}{% if nic.is_primary and (nic.gateway | length > 0) %},{{ nic.gateway }}{% endif %}
+
+{% if (nic.dns | length) > 0 %}
+dns={{ nic.dns | join(';') }};
+{% endif %}
+{% if nic.domain | length > 0 %}
+dns-search={{ nic.domain }};
+{% endif %}
+{% if not nic.is_primary %}
+never-default=true
+{% endif %}
+{% else %}
+method=auto
+{% endif %}
+
+[ipv6]
+addr-gen-mode=default
+method=auto
+EOF
+  chmod 0600 "/etc/NetworkManager/system-connections/homelab-{{ nic.key }}.nmconnection"
+{% endfor %}
+
+  if command -v nmcli >/dev/null 2>&1 && nmcli general status >/dev/null 2>&1; then
+    nmcli connection reload 2>/dev/null || true
+{% for nic in _kvm_vm_plan.nics %}
+    nmcli connection up "homelab-{{ nic.key }}" 2>/dev/null || true
+{% endfor %}
+  fi
+fi
+
+# 3. Configure Netplan (Ubuntu Server / Desktop)
+if [ -d /etc/netplan ]; then
+  # Remove default installer DHCP netplan file if present so our MAC-matched config takes full control
+  rm -f /etc/netplan/00-installer-config.yaml /etc/netplan/50-cloud-init.yaml
+
+  cat <<'EOF' > /etc/netplan/60-homelab-network.yaml
+network:
+  version: 2
+  ethernets:
+{% for nic in _kvm_vm_plan.nics %}
+    {{ nic.key }}:
+{% if nic.mac | length > 0 %}
+      match:
+        macaddress: "{{ nic.mac }}"
+{% else %}
+      match:
+        name: "en*"
+{% endif %}
+{% if nic.mode == 'static' %}
+      dhcp4: false
+      addresses:
+        - {{ nic.ip }}/{{ nic.prefix_length }}
+{% if nic.is_primary and (nic.gateway | length > 0) %}
+      routes:
+        - to: default
+          via: {{ nic.gateway }}
+{% endif %}
+{% if (nic.dns | length) > 0 or (nic.domain | length) > 0 %}
+      nameservers:
+{% if (nic.dns | length) > 0 %}
+        addresses:
+{% for ns in nic.dns %}
+          - {{ ns }}
+{% endfor %}
+{% endif %}
+{% if nic.domain | length > 0 %}
+        search:
+          - {{ nic.domain }}
+{% endif %}
+{% endif %}
+{% else %}
+      dhcp4: true
+{% endif %}
+{% endfor %}
+EOF
+  chmod 0600 /etc/netplan/60-homelab-network.yaml
+  if command -v netplan >/dev/null 2>&1; then
+    netplan generate 2>/dev/null || true
+    # Apply immediately only if systemd-networkd or NetworkManager is active (skipped cleanly in chroot)
+    if [ -d /run/systemd/system ]; then
+      netplan apply 2>/dev/null || true
+    fi
+  fi
+fi

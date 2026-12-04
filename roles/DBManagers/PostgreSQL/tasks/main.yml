@@ -1,0 +1,296 @@
+---
+- name: Ensure OS family is supported by PostgreSQL role
+  ansible.builtin.assert:
+    that:
+      - ansible_facts['os_family'] in ['Debian', 'RedHat', 'Suse']
+    fail_msg: "Unsupported OS family '{{ ansible_facts['os_family'] }}' for PostgreSQL role (supported: Debian, RedHat, Suse)."
+
+- name: Install PostgreSQL packages
+  ansible.builtin.package:
+    name: "{{ postgresql_packages }}"
+    state: present
+
+- name: Prepare PostgreSQL cluster on Debian family
+  ansible.builtin.include_tasks: debian.yml
+  when: ansible_facts['os_family'] == 'Debian'
+
+- name: Prepare PostgreSQL cluster on RedHat family
+  ansible.builtin.include_tasks: redhat.yml
+  when: ansible_facts['os_family'] == 'RedHat'
+
+- name: Prepare PostgreSQL cluster on SUSE family
+  ansible.builtin.include_tasks: suse.yml
+  when: ansible_facts['os_family'] == 'Suse'
+
+- name: Check if libvirt (virsh) is installed
+  ansible.builtin.stat:
+    path: /usr/bin/virsh
+  register: _postgresql_virsh_bin
+
+- name: Query libvirt default network for its virtual bridge NIC
+  ansible.builtin.command:
+    cmd: "virsh net-info {{ postgresql_libvirt_network_name }}"
+  register: _postgresql_libvirt_net_info
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when:
+    - postgresql_bind_libvirt_nic | bool
+    - _postgresql_virsh_bin.stat.exists
+
+- name: Start libvirt default network if installed but inactive
+  ansible.builtin.command:
+    cmd: "virsh net-start {{ postgresql_libvirt_network_name }}"
+  when:
+    - postgresql_bind_libvirt_nic | bool
+    - postgresql_libvirt_autostart_network | bool
+    - _postgresql_virsh_bin.stat.exists
+    - _postgresql_libvirt_net_info.rc | default(1) == 0
+    - _postgresql_libvirt_net_info.stdout is regex('Active:\s+no')
+  changed_when: true
+
+- name: Refresh network facts after virtualization and package installation
+  ansible.builtin.setup:
+    gather_subset:
+      - "!all"
+      - network
+
+- name: Extract default libvirt bridge interface name
+  ansible.builtin.set_fact:
+    _postgresql_libvirt_bridge_candidates: >-
+      {{
+        (
+          _postgresql_libvirt_net_info.stdout
+          | default('')
+          | regex_search('(?m)^Bridge:\s+(\S+)', '\1')
+        )
+        | default([], true)
+      }}
+
+- name: Set detected libvirt virtual NIC
+  ansible.builtin.set_fact:
+    _postgresql_detected_libvirt_nic: >-
+      {{
+        (_postgresql_libvirt_bridge_candidates | first)
+        if (_postgresql_libvirt_bridge_candidates | length > 0 and (_postgresql_libvirt_bridge_candidates | first) not in ['', '-'])
+        else (
+          postgresql_libvirt_network_name
+          if (postgresql_libvirt_network_name | default('') in ansible_facts)
+          else ''
+        )
+      }}
+
+- name: Determine whether to bind PostgreSQL to libvirt default virtual NIC
+  ansible.builtin.set_fact:
+    _postgresql_use_libvirt_nic: >-
+      {{
+        (postgresql_bind_libvirt_nic | bool)
+        and (_postgresql_virsh_bin.stat.exists | bool)
+        and (_postgresql_detected_libvirt_nic | length > 0)
+        and (_postgresql_detected_libvirt_nic in ansible_facts)
+        and (ansible_facts[_postgresql_detected_libvirt_nic]['ipv4']['address'] is defined)
+      }}
+
+- name: Set PostgreSQL bind address and allowed CIDR from libvirt default virtual NIC
+  ansible.builtin.set_fact:
+    _postgresql_target_interface: "{{ _postgresql_detected_libvirt_nic }}"
+    _postgresql_bind_address: "{{ ansible_facts[_postgresql_detected_libvirt_nic]['ipv4']['address'] }}"
+    _postgresql_allowed_cidr: >-
+      {{
+        ansible_facts[_postgresql_detected_libvirt_nic]['ipv4']['network']
+        ~ '/'
+        ~ ansible_facts[_postgresql_detected_libvirt_nic]['ipv4']['prefix']
+      }}
+  when: _postgresql_use_libvirt_nic | bool
+
+- name: Fall back to machine default IPv4 network interface for PostgreSQL
+  ansible.builtin.set_fact:
+    _postgresql_target_interface: "{{ ansible_facts['default_ipv4']['interface'] | default('lo') }}"
+    _postgresql_bind_address: "{{ ansible_facts['default_ipv4']['address'] | default('127.0.0.1') }}"
+    _postgresql_allowed_cidr: >-
+      {{
+        (ansible_facts['default_ipv4']['network'] ~ '/' ~ ansible_facts['default_ipv4']['prefix'])
+        if (ansible_facts['default_ipv4']['network'] is defined and ansible_facts['default_ipv4']['prefix'] is defined)
+        else '127.0.0.1/32'
+      }}
+  when: not (_postgresql_use_libvirt_nic | bool)
+
+- name: Compute PostgreSQL listen_addresses value
+  ansible.builtin.set_fact:
+    _postgresql_listen_addresses: >-
+      {{
+        'localhost'
+        if _postgresql_bind_address in ['127.0.0.1', 'localhost']
+        else 'localhost,' ~ _postgresql_bind_address
+      }}
+
+- name: Report selected PostgreSQL network configuration
+  ansible.builtin.debug:
+    msg: >-
+      PostgreSQL will listen on '{{ _postgresql_listen_addresses }}' (interface: {{ _postgresql_target_interface }})
+      and accept {{ postgresql_hba_auth_method }} connections from {{ _postgresql_allowed_cidr }}.
+
+- name: Verify PostgreSQL configuration directory was detected
+  ansible.builtin.assert:
+    that:
+      - _postgresql_conf_dir | default('') | length > 0
+    fail_msg: "Could not locate PostgreSQL configuration directory (expected postgresql.conf)."
+  when: not ansible_check_mode
+
+- name: Configure PostgreSQL listen_addresses, port, and pg_hba.conf
+  when: _postgresql_conf_dir | default('') | length > 0
+  block:
+    - name: Configure listen_addresses in postgresql.conf
+      ansible.builtin.lineinfile:
+        path: "{{ _postgresql_conf_dir }}/postgresql.conf"
+        regexp: "^#?\\s*listen_addresses\\s*="
+        line: "listen_addresses = '{{ _postgresql_listen_addresses }}'"
+      notify: Restart postgresql
+
+    - name: Configure port in postgresql.conf
+      ansible.builtin.lineinfile:
+        path: "{{ _postgresql_conf_dir }}/postgresql.conf"
+        regexp: "^#?\\s*port\\s*="
+        line: "port = {{ postgresql_port }}"
+      notify: Restart postgresql
+
+    - name: Allow connections from {{ _postgresql_allowed_cidr }} in pg_hba.conf
+      ansible.builtin.blockinfile:
+        path: "{{ _postgresql_conf_dir }}/pg_hba.conf"
+        marker: "# {mark} ANSIBLE MANAGED BLOCK - HomeLab PostgreSQL network access"
+        block: |
+          host    all             all             {{ _postgresql_allowed_cidr }}        {{ postgresql_hba_auth_method }}
+      notify: Restart postgresql
+
+- name: Remove legacy wait-virbr0.conf systemd drop-ins if present
+  ansible.builtin.file:
+    path: "{{ item }}/wait-virbr0.conf"
+    state: absent
+  loop: "{{ _postgresql_systemd_unit_dropin_dirs }}"
+  notify: Reload systemd daemon
+
+- name: Ensure PostgreSQL starts after libvirt when bound to libvirt virtual NIC
+  when: _postgresql_use_libvirt_nic | bool
+  block:
+    - name: Create systemd drop-in directories for PostgreSQL
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      loop: "{{ _postgresql_systemd_unit_dropin_dirs }}"
+
+    - name: Install systemd drop-in ordering PostgreSQL after libvirt and waiting for bridge IP
+      ansible.builtin.copy:
+        dest: "{{ item }}/wait-libvirt-nic.conf"
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [Unit]
+          After=network-online.target libvirtd.service virtnetworkd.service
+          Wants=network-online.target
+
+          [Service]
+          ExecStartPre=/bin/sh -c 'for i in $(seq 1 30); do ip -4 addr show dev {{ _postgresql_target_interface }} 2>/dev/null | grep -q "{{ _postgresql_bind_address }}/" && exit 0; sleep 1; done; exit 0'
+      loop: "{{ _postgresql_systemd_unit_dropin_dirs }}"
+      notify: Reload systemd daemon
+
+- name: Remove libvirt NIC systemd drop-ins if falling back to default interface
+  ansible.builtin.file:
+    path: "{{ item }}/wait-libvirt-nic.conf"
+    state: absent
+  loop: "{{ _postgresql_systemd_unit_dropin_dirs }}"
+  when: not (_postgresql_use_libvirt_nic | bool)
+  notify: Reload systemd daemon
+
+- name: Check if UFW is installed (Debian)
+  ansible.builtin.stat:
+    path: /usr/sbin/ufw
+  register: _postgresql_ufw_bin
+  when:
+    - postgresql_configure_firewall | bool
+    - ansible_facts['os_family'] == 'Debian'
+
+- name: Open PostgreSQL port in UFW for {{ _postgresql_target_interface }} (Debian)
+  ansible.builtin.command:
+    cmd: >-
+      ufw allow in on {{ _postgresql_target_interface }}
+      from {{ _postgresql_allowed_cidr }}
+      to any port {{ postgresql_port }}
+      proto tcp
+      comment 'HomeLab PostgreSQL'
+  register: _postgresql_ufw_rule
+  changed_when: >-
+    'Rule added' in _postgresql_ufw_rule.stdout
+    or 'Rules updated' in _postgresql_ufw_rule.stdout
+  when:
+    - postgresql_configure_firewall | bool
+    - ansible_facts['os_family'] == 'Debian'
+    - _postgresql_ufw_bin.stat.exists | default(false)
+    - _postgresql_bind_address not in ['127.0.0.1', 'localhost']
+
+- name: Gather service facts to detect firewalld
+  ansible.builtin.service_facts:
+
+- name: Open PostgreSQL port in firewalld for {{ _postgresql_target_interface }} (RedHat / SUSE)
+  when:
+    - postgresql_configure_firewall | bool
+    - ansible_facts['os_family'] in ['RedHat', 'Suse']
+    - _postgresql_bind_address not in ['127.0.0.1', 'localhost']
+    - "'firewalld.service' in ansible_facts.services"
+    - ansible_facts.services['firewalld.service'].state == 'running'
+  block:
+    - name: Detect firewalld zone for {{ _postgresql_target_interface }}
+      ansible.builtin.command:
+        cmd: "firewall-cmd --get-zone-of-interface={{ _postgresql_target_interface }}"
+      register: _postgresql_firewalld_iface_zone
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Detect default firewalld zone if interface is unassigned
+      ansible.builtin.command:
+        cmd: firewall-cmd --get-default-zone
+      register: _postgresql_firewalld_default_zone
+      changed_when: false
+      check_mode: false
+      when: _postgresql_firewalld_iface_zone.rc != 0
+
+    - name: Set target firewalld zone
+      ansible.builtin.set_fact:
+        _postgresql_firewalld_zone: >-
+          {{
+            (_postgresql_firewalld_iface_zone.stdout | trim)
+            if _postgresql_firewalld_iface_zone.rc == 0
+            else (_postgresql_firewalld_default_zone.stdout | trim)
+          }}
+
+    - name: Check if postgresql service is allowed in firewalld zone
+      ansible.builtin.command:
+        cmd: "firewall-cmd --permanent --zone={{ _postgresql_firewalld_zone }} --query-service=postgresql"
+      register: _postgresql_firewalld_query
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Allow postgresql service in firewalld zone
+      ansible.builtin.command:
+        cmd: "firewall-cmd --permanent --zone={{ _postgresql_firewalld_zone }} --add-service=postgresql"
+      when: _postgresql_firewalld_query.rc != 0
+      changed_when: true
+      register: _postgresql_firewalld_added
+
+    - name: Reload firewalld to apply PostgreSQL rule
+      ansible.builtin.command:
+        cmd: firewall-cmd --reload
+      when: _postgresql_firewalld_added is changed
+      changed_when: true
+
+- name: Ensure PostgreSQL service is enabled and running
+  ansible.builtin.service:
+    name: "{{ postgresql_service_name }}"
+    enabled: true
+    state: started
+  when: (not ansible_check_mode) or ((postgresql_service_name ~ '.service') in ansible_facts.services)

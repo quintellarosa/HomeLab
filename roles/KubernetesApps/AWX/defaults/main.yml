@@ -1,0 +1,78 @@
+---
+# Object-like role defaults recursively overridden by inventory 'deploys.AWX' (inventory prevails)
+_awx_primary_network: "{{ bind_to_interface | default((attached_networks | default([]) | first) | default((create_networks | default([]) | first) | default('', true), true), true) }}"
+awx_deploy_defaults:
+  name: "awx"
+  namespace: "awx"
+  hostname: "awx.{{ domain }}"
+  postgresql:
+    host: "{{ networks[_awx_primary_network].gateway if (networks is defined and (_awx_primary_network in networks)) else '' }}"
+    port: 5432
+    database: "awx"
+    user: "awx"
+    sslmode: "prefer"
+  replicas:
+    web: 1
+    task: 1
+  storage:
+    persistence: true
+    size: "8Gi"
+    access_mode: "ReadWriteOnce"
+
+_awx_cfg: >-
+  {{
+    awx_deploy_defaults
+    | combine(
+        (deploys.AWX | default({}))
+        if (deploys is defined and deploys is mapping and deploys.AWX is defined and deploys.AWX is mapping)
+        else {},
+        recursive=True
+      )
+  }}
+
+# AWX instance identity & namespace
+awx_name: "{{ _awx_cfg.name }}"
+awx_namespace: "{{ _awx_cfg.namespace }}"
+awx_manifest_dir: "/etc/kubernetes/awx"
+
+# AWX web UI & TLS settings (follows global inventory 'domain')
+awx_hostname: "{{ _awx_cfg.hostname }}"
+awx_ingress_class_name: "cilium"
+awx_cert_manager_issuer: "homelab-ca"
+awx_tls_secret_name: "{{ awx_name }}-tls-secret"
+
+# AWX admin account (password provided via vault/vault.yml -> vault_awx_admin_password)
+awx_admin_user: "admin"
+awx_admin_password: "{{ vault_awx_admin_password | default('') }}"
+awx_admin_password_secret_name: "{{ awx_name }}-admin-password"
+
+# External PostgreSQL connection settings (derived from inventory 'deploys.AWX.postgresql')
+awx_pg_host: "{{ _awx_cfg.postgresql.host }}"
+awx_pg_port: "{{ _awx_cfg.postgresql.port }}"
+awx_pg_database: "{{ _awx_cfg.postgresql.database }}"
+awx_pg_user: "{{ _awx_cfg.postgresql.user }}"
+awx_pg_sslmode: "{{ _awx_cfg.postgresql.sslmode }}"
+awx_pg_password: "{{ vault_awx_pg_password | default('') }}"
+awx_pg_secret_name: "{{ awx_name }}-postgres-configuration"
+
+# Automatically ensure the AWX role, database, pg_hba.conf, and firewall allow K8s pods when postgresql.host is local
+awx_manage_local_postgres_db: true
+awx_pod_network_cidr: "{{ kubernetes_pod_network_cidr | default('10.244.0.0/16') }}"
+awx_pg_hba_auth_method: "scram-sha-256"
+awx_pg_service_name: "postgresql"
+awx_configure_pg_firewall: true
+
+# Inject HomeLab Root CA into AWX pods (for HTTPS GitLab/internal endpoints)
+awx_ca_cert_file: "/etc/kubernetes/homelab-root-ca.crt"
+awx_ca_secret_name: "{{ awx_name }}-custom-cacert"
+
+# AWX sizing & persistence (inventory 'deploys.AWX.replicas' / 'deploys.AWX.storage' prevail)
+awx_web_replicas: "{{ _awx_cfg.replicas.web }}"
+awx_task_replicas: "{{ _awx_cfg.replicas.task }}"
+awx_projects_persistence: "{{ _awx_cfg.storage.persistence }}"
+awx_projects_storage_size: "{{ _awx_cfg.storage.size }}"
+awx_projects_storage_access_mode: "{{ _awx_cfg.storage.access_mode }}"
+
+# Kubernetes control-plane detection paths (kubeadm master)
+awx_kubeconfig: "/etc/kubernetes/admin.conf"
+awx_apiserver_manifest: "/etc/kubernetes/manifests/kube-apiserver.yaml"

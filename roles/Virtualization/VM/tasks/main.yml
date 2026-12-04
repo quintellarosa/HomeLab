@@ -1,0 +1,89 @@
+---
+- name: Ensure OS family is supported by VM role
+  ansible.builtin.assert:
+    that:
+      - ansible_facts['os_family'] in ['Debian', 'RedHat', 'Suse']
+    fail_msg: >-
+      Unsupported OS family '{{ ansible_facts['os_family'] }}' for VM role
+      (supported: Debian, RedHat, Suse).
+
+- name: Verify VirtualMachines group exists in inventory
+  ansible.builtin.assert:
+    that:
+      - "'VirtualMachines' in groups"
+      - (groups['VirtualMachines'] | length) > 0
+    fail_msg: "Inventory group 'VirtualMachines' is missing or empty in inventory.yml."
+
+- name: Ensure VM provisioning tools are installed
+  ansible.builtin.package:
+    name: "{{ kvm_vm_packages_by_family[ansible_facts['os_family']] }}"
+    state: present
+
+- name: Ensure virtual disk storage directory exists
+  ansible.builtin.file:
+    path: "{{ kvm_vm_disk_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Normalize optional kvm_vm_only filter list
+  ansible.builtin.set_fact:
+    _kvm_vm_only_list: >-
+      {{
+        [kvm_vm_only | trim]
+        if (kvm_vm_only is string and (kvm_vm_only | trim | length) > 0)
+        else (
+          kvm_vm_only
+          if (kvm_vm_only is sequence and kvm_vm_only is not string)
+          else []
+        )
+      }}
+
+- name: Select VMs from VirtualMachines group assigned to this hypervisor
+  ansible.builtin.set_fact:
+    _kvm_vm_hypervisor_all: >-
+      {%- set matched = [] -%}
+      {%- for vm in groups['VirtualMachines'] -%}
+        {%- set hv = hostvars[vm]['hypervisor'] | default('') -%}
+        {%- if hv == inventory_hostname or hv == '' -%}
+          {%- set _ = matched.append(vm) -%}
+        {%- endif -%}
+      {%- endfor -%}
+      {{ matched }}
+
+- name: Verify every VM requested in kvm_vm_only exists for hypervisor {{ inventory_hostname }}
+  ansible.builtin.assert:
+    that:
+      - item in _kvm_vm_hypervisor_all
+    fail_msg: >-
+      Requested VM '{{ item }}' in 'kvm_vm_only' was not found in inventory group 'VirtualMachines'
+      for hypervisor '{{ inventory_hostname }}'. Available VMs: {{ _kvm_vm_hypervisor_all | join(', ') }}.
+  loop: "{{ _kvm_vm_only_list }}"
+  when: (_kvm_vm_only_list | length) > 0
+
+- name: Compute final ordered list of VMs to provision
+  ansible.builtin.set_fact:
+    _kvm_vm_targets: >-
+      {{
+        (
+          _kvm_vm_hypervisor_all
+          | select('in', _kvm_vm_only_list)
+          | list
+        )
+        if (_kvm_vm_only_list | length > 0)
+        else _kvm_vm_hypervisor_all
+      }}
+
+- name: Report target VMs selected for provisioning on {{ inventory_hostname }}
+  ansible.builtin.debug:
+    msg: >-
+      Selected {{ _kvm_vm_targets | length }} VM(s) for hypervisor '{{ inventory_hostname }}':
+      {{ _kvm_vm_targets | join(', ') }}.
+
+- name: Provision each selected VM in series
+  ansible.builtin.include_tasks: create_one.yml
+  loop: "{{ _kvm_vm_targets }}"
+  loop_control:
+    loop_var: _kvm_vm_name
+    label: "{{ _kvm_vm_name }}"

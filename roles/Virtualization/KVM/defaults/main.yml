@@ -1,0 +1,97 @@
+---
+kvm_user: "{{ target_user | default(lookup('ansible.builtin.env', 'SUDO_USER') or lookup('ansible.builtin.env', 'USER'), true) }}"
+kvm_enable_networks: true
+
+# Inventory 'create_networks' prevails; falls back to all keys in 'networks' only if overridden explicitly
+kvm_networks_to_create: "{{ create_networks | default([]) }}"
+
+kvm_user_groups:
+  - libvirt
+  - kvm
+
+# PCI-Express Passthrough (IOMMU + VFIO)
+kvm_enable_pcie_passthrough: true
+kvm_vfio_modules:
+  - vfio
+  - vfio_iommu_type1
+  - vfio_pci
+
+# Optional list of PCI "vendor:device" IDs to bind to vfio-pci at boot.
+# 144d:a80a = Samsung PM9A1 476.9G NVMe SSD (02:00.0, IOMMU group 16).
+kvm_vfio_pci_ids:
+  - "144d:a80a"
+
+# Kernel driver names that must wait for vfio-pci so vfio-pci claims the PCI IDs first.
+kvm_vfio_softdeps:
+  - nvme
+
+# Ignore unhandled MSRs in KVM (recommended for Windows / Windows Server guests)
+kvm_ignore_msrs: true
+
+# Graceful VM shutdown on host poweroff / reboot (GNOME Power Off, systemctl poweroff, reboot)
+# Configures libvirt-guests AND installs an agent-first / ACPI-fallback shutdown service.
+kvm_graceful_shutdown_enabled: true
+kvm_graceful_shutdown_timeout: 180
+kvm_graceful_shutdown_parallel: 10
+
+kvm_packages_by_family:
+  Debian:
+    common:
+      - qemu-utils
+      - libvirt-daemon-system
+      - libvirt-clients
+      - virtinst
+      - virt-manager
+      - swtpm
+      - swtpm-tools
+      - bridge-utils
+    x86_64:
+      - qemu-system-x86
+      - ovmf
+    aarch64:
+      - qemu-system-arm
+      - qemu-efi-aarch64
+
+  RedHat:
+    common:
+      - qemu-kvm
+      - qemu-img
+      - libvirt
+      - libvirt-client
+      - virt-install
+      - virt-manager
+      - swtpm
+      - swtpm-tools
+    x86_64:
+      - edk2-ovmf
+    aarch64:
+      - edk2-aarch64
+
+  Suse:
+    common:
+      - qemu-tools
+      - libvirt
+      - libvirt-daemon-qemu
+      - libvirt-client
+      - virt-install
+      - virt-manager
+      - swtpm
+    x86_64:
+      - qemu-kvm
+      - qemu-ovmf-x86_64
+    aarch64:
+      - qemu-arm
+      - qemu-uefi-aarch64
+
+kvm_arch_key: >-
+  {{
+    'aarch64'
+    if ansible_facts['architecture'] in ['aarch64', 'arm64']
+    else 'x86_64'
+  }}
+
+kvm_packages: >-
+  {{
+    (kvm_packages_by_family[ansible_facts['os_family']]['common'] | default([]))
+    + (kvm_packages_by_family[ansible_facts['os_family']][kvm_arch_key] | default([]))
+  }}

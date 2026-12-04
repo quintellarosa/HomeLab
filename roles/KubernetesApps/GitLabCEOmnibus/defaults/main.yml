@@ -1,0 +1,80 @@
+---
+# Object-like role defaults recursively overridden by inventory 'deploys.GitLab' / 'deploys.GitLabCEOmnibus' (inventory prevails)
+_gitlab_primary_network: "{{ bind_to_interface | default((attached_networks | default([]) | first) | default((create_networks | default([]) | first) | default('', true), true), true) }}"
+gitlab_deploy_defaults:
+  name: "gitlab"
+  namespace: "gitlab"
+  image: "gitlab/gitlab-ce:19.6.2-ce.0"
+  hostname: "gitlab.{{ domain }}"
+  postgresql:
+    host: "{{ networks[_gitlab_primary_network].gateway if (networks is defined and (_gitlab_primary_network in networks)) else '' }}"
+    port: 5432
+    database: "gitlabhq_production"
+    user: "gitlab"
+    sslmode: "prefer"
+
+_gitlab_inventory_deploy: >-
+  {{
+    deploys.GitLabCEOmnibus
+    if (deploys is defined and deploys is mapping and deploys.GitLabCEOmnibus is defined and deploys.GitLabCEOmnibus is mapping)
+    else (
+      deploys.GitLab
+      if (deploys is defined and deploys is mapping and deploys.GitLab is defined and deploys.GitLab is mapping)
+      else {}
+    )
+  }}
+_gitlab_cfg: "{{ gitlab_deploy_defaults | combine(_gitlab_inventory_deploy, recursive=True) }}"
+
+# GitLab CE Omnibus image & Kubernetes placement
+gitlab_name: "{{ _gitlab_cfg.name }}"
+gitlab_namespace: "{{ _gitlab_cfg.namespace }}"
+gitlab_image: "{{ _gitlab_cfg.image }}"
+gitlab_manifest_dir: "/etc/kubernetes/gitlab"
+
+# Web UI & TLS settings (follows global inventory 'domain')
+gitlab_hostname: "{{ _gitlab_cfg.hostname }}"
+gitlab_ingress_class_name: "cilium"
+gitlab_cert_manager_issuer: "homelab-ca"
+gitlab_tls_secret_name: "{{ gitlab_name }}-tls-secret"
+
+# Initial root user password (provided via vault/vault.yml -> vault_gitlab_root_password)
+gitlab_root_password: "{{ vault_gitlab_root_password | default('') }}"
+
+# External PostgreSQL connection settings (derived from inventory 'deploys.GitLab.postgresql')
+gitlab_pg_host: "{{ _gitlab_cfg.postgresql.host }}"
+gitlab_pg_port: "{{ _gitlab_cfg.postgresql.port }}"
+gitlab_pg_database: "{{ _gitlab_cfg.postgresql.database }}"
+gitlab_pg_user: "{{ _gitlab_cfg.postgresql.user }}"
+gitlab_pg_sslmode: "{{ _gitlab_cfg.postgresql.sslmode }}"
+gitlab_pg_password: "{{ vault_gitlab_pg_password | default('') }}"
+
+# Local PostgreSQL automation (only runs when postgresql.host points to this host; leaves PostgreSQL role untouched)
+gitlab_manage_local_postgres_db: true
+gitlab_pod_network_cidr: "{{ kubernetes_pod_network_cidr | default('10.244.0.0/16') }}"
+gitlab_pg_hba_auth_method: "scram-sha-256"
+gitlab_pg_service_name: "postgresql"
+gitlab_configure_pg_firewall: true
+# GitLab 19.x loads 60k+ lines of partitioned schema in a single transaction (PG default 64 is too low)
+gitlab_pg_max_locks_per_transaction: 512
+
+# HomeLab Private Root CA trust inside GitLab (/etc/gitlab/trusted-certs/)
+gitlab_ca_cert_file: "/etc/kubernetes/homelab-root-ca.crt"
+gitlab_ca_secret_name: "{{ gitlab_name }}-custom-cacert"
+
+# Storage (ReadWriteOnce via default local-path StorageClass)
+gitlab_config_storage_size: "1Gi"
+gitlab_data_storage_size: "20Gi"
+gitlab_logs_storage_size: "2Gi"
+
+# Expose Git SSH service via MetalLB LoadBalancer (port 22)
+gitlab_expose_ssh_loadbalancer: true
+gitlab_ssh_port: 22
+
+# HomeLab workstation resource tuning
+gitlab_puma_workers: 2
+gitlab_sidekiq_concurrency: 10
+gitlab_enable_prometheus: false
+
+# Kubernetes control-plane detection paths (kubeadm master)
+gitlab_kubeconfig: "/etc/kubernetes/admin.conf"
+gitlab_apiserver_manifest: "/etc/kubernetes/manifests/kube-apiserver.yaml"

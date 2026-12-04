@@ -1,0 +1,384 @@
+---
+- name: Verify required domain is defined for ActiveDirectoryDomainServices
+  ansible.builtin.assert:
+    that:
+      - win_ad_domain_name is defined
+      - (win_ad_domain_name | length) > 0
+    fail_msg: "domain must be defined in inventory.yml before running ActiveDirectoryDomainServices."
+
+- name: Ensure AD-Domain-Services Windows feature is installed
+  ansible.windows.win_feature:
+    name: AD-Domain-Services
+    include_management_tools: true
+    state: present
+  register: _win_ad_feature
+
+- name: Reboot Windows Server if required after installing AD-Domain-Services
+  ansible.windows.win_reboot:
+    reboot_timeout: "{{ win_ad_reboot_timeout }}"
+  when:
+    - win_ad_reboot | bool
+    - _win_ad_feature.reboot_required | default(false) | bool
+
+- name: Check whether Active Directory forest/domain is already configured
+  ansible.windows.win_powershell:
+    script: |
+      $Ansible.Changed = $false
+      try {
+        $dom = Get-ADDomain -ErrorAction Stop
+        $Ansible.Result.configured = $true
+        $Ansible.Result.dns_root = $dom.DNSRoot
+        $Ansible.Result.netbios_name = $dom.NetBIOSName
+      } catch {
+        $Ansible.Result.configured = $false
+      }
+  register: _win_ad_status
+  check_mode: false
+
+- name: Verify DSRM Safe Mode password is provided before creating new AD forest
+  ansible.builtin.assert:
+    that:
+      - win_ad_safe_mode_password is defined
+      - (win_ad_safe_mode_password | length) >= 8
+    fail_msg: >-
+      Active Directory is not yet configured and 'win_ad_safe_mode_password' is missing or too short.
+      Create or edit the encrypted vault file 'vault/vault.yml' (ansible-vault edit vault/vault.yml) defining
+      'vault_win_ad_safe_mode_password', then run the playbook with '--ask-vault-pass'.
+  when: not (_win_ad_status.result.configured | default(false) | bool)
+
+- name: Create new Active Directory forest and promote Domain Controller
+  microsoft.ad.domain:
+    dns_domain_name: "{{ win_ad_domain_name }}"
+    domain_netbios_name: "{{ win_ad_netbios_name }}"
+    safe_mode_password: "{{ win_ad_safe_mode_password }}"
+    install_dns: "{{ win_ad_install_dns | bool }}"
+    reboot: "{{ win_ad_reboot | bool }}"
+    reboot_timeout: "{{ win_ad_reboot_timeout }}"
+  register: _win_ad_promote
+  no_log: true
+  when: not (_win_ad_status.result.configured | default(false) | bool)
+
+- name: Ensure Active Directory services (NTDS, ADWS, Netlogon) are enabled and running
+  ansible.windows.win_service:
+    name: "{{ item }}"
+    start_mode: auto
+    state: started
+  loop:
+    - NTDS
+    - ADWS
+    - Netlogon
+  when:
+    - not ansible_check_mode
+    - (_win_ad_status.result.configured | default(false) | bool) or (_win_ad_promote is changed)
+
+# ---------------------------------------------------------------------------
+# LDAPS (TCP/636) via HomeLab cert-manager ClusterIssuer ('homelab-ca')
+# ---------------------------------------------------------------------------
+- name: Configure LDAPS certificate from HomeLab Root CA on Domain Controller
+  when:
+    - win_ad_ldaps_enabled | bool
+    - not ansible_check_mode
+    - (_win_ad_status.result.configured | default(false) | bool) or (_win_ad_promote is changed)
+  block:
+    - name: Issue or fetch Domain Controller LDAPS certificate from HomeLab cert-manager
+      delegate_to: "{{ win_ad_ldaps_k8s_host }}"
+      become: false
+      no_log: true
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - |
+            import base64
+            import json
+            import os
+            import secrets
+            import subprocess
+            import sys
+            import tempfile
+            import time
+
+            (
+                cm_ns,
+                issuer_name,
+                cert_name,
+                secret_name,
+                fqdn,
+                short_name,
+                domain_name,
+                dc_ip,
+                duration,
+                renew_before,
+            ) = sys.argv[1:11]
+
+            kube_env = os.environ.copy()
+            if not kube_env.get("KUBECONFIG") and not os.path.exists(os.path.expanduser("~/.kube/config")):
+                if os.path.exists("/etc/kubernetes/admin.conf"):
+                    kube_env["KUBECONFIG"] = "/etc/kubernetes/admin.conf"
+
+            def kctl(*args, stdin_data=None):
+                return subprocess.check_output(
+                    ["kubectl", *args],
+                    input=stdin_data,
+                    env=kube_env,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+
+            # Skip gracefully if Kubernetes cluster / homelab-ca ClusterIssuer is not reachable yet
+            try:
+                kctl("get", "clusterissuer", issuer_name)
+            except Exception as exc:
+                print(json.dumps({"available": False, "reason": str(exc)}))
+                sys.exit(0)
+
+            dns_names = []
+            for d in (fqdn, fqdn.lower(), short_name, short_name.lower(), domain_name, domain_name.lower()):
+                if d and d not in dns_names:
+                    dns_names.append(d)
+
+            cert_manifest = {
+                "apiVersion": "cert-manager.io/v1",
+                "kind": "Certificate",
+                "metadata": {"name": cert_name, "namespace": cm_ns},
+                "spec": {
+                    "secretName": secret_name,
+                    "duration": duration,
+                    "renewBefore": renew_before,
+                    "commonName": fqdn,
+                    "dnsNames": dns_names,
+                    "ipAddresses": [dc_ip] if dc_ip else [],
+                    "privateKey": {
+                        "algorithm": "RSA",
+                        "size": 2048,
+                        "encoding": "PKCS1",
+                        "rotationPolicy": "Never",
+                    },
+                    "usages": [
+                        "digital signature",
+                        "key encipherment",
+                        "server auth",
+                    ],
+                    "issuerRef": {
+                        "name": issuer_name,
+                        "kind": "ClusterIssuer",
+                    },
+                },
+            }
+
+            kctl("apply", "-f", "-", stdin_data=json.dumps(cert_manifest))
+
+            # Wait up to 60s for cert-manager to issue the certificate Secret
+            secret_data = {}
+            for _ in range(30):
+                try:
+                    raw = kctl("-n", cm_ns, "get", "secret", secret_name, "-o", "json")
+                    sd = json.loads(raw).get("data") or {}
+                    if sd.get("tls.crt") and sd.get("tls.key"):
+                        secret_data = sd
+                        break
+                except Exception:
+                    pass
+                time.sleep(2)
+
+            if not secret_data:
+                raise SystemExit(f"Timed out waiting for cert-manager Secret '{cm_ns}/{secret_name}'.")
+
+            tls_crt_pem = base64.b64decode(secret_data["tls.crt"])
+            tls_key_pem = base64.b64decode(secret_data["tls.key"])
+
+            if secret_data.get("ca.crt"):
+                ca_crt_pem = base64.b64decode(secret_data["ca.crt"])
+            else:
+                raw_ca = kctl("-n", cm_ns, "get", "secret", "homelab-root-ca-secret", "-o", "json")
+                ca_crt_pem = base64.b64decode(json.loads(raw_ca)["data"]["tls.crt"])
+
+            pfx_pass = secrets.token_hex(16)
+            with tempfile.TemporaryDirectory() as td:
+                crt_p = os.path.join(td, "tls.crt")
+                key_p = os.path.join(td, "tls.key")
+                ca_p = os.path.join(td, "ca.crt")
+                pfx_p = os.path.join(td, "ldaps.pfx")
+                with open(crt_p, "wb") as f:
+                    f.write(tls_crt_pem)
+                with open(key_p, "wb") as f:
+                    f.write(tls_key_pem)
+                with open(ca_p, "wb") as f:
+                    f.write(ca_crt_pem)
+
+                fp_out = subprocess.check_output(
+                    ["openssl", "x509", "-in", crt_p, "-noout", "-fingerprint", "-sha1"],
+                    text=True,
+                ).strip()
+                leaf_thumb = fp_out.split("=", 1)[1].replace(":", "").upper()
+
+                ca_fp_out = subprocess.check_output(
+                    ["openssl", "x509", "-in", ca_p, "-noout", "-fingerprint", "-sha1"],
+                    text=True,
+                ).strip()
+                ca_thumb = ca_fp_out.split("=", 1)[1].replace(":", "").upper()
+
+                subprocess.check_call(
+                    [
+                        "openssl", "pkcs12", "-export",
+                        "-out", pfx_p,
+                        "-inkey", key_p,
+                        "-in", crt_p,
+                        "-certfile", ca_p,
+                        "-passout", f"pass:{pfx_pass}",
+                    ]
+                )
+                with open(pfx_p, "rb") as f:
+                    pfx_b64 = base64.b64encode(f.read()).decode("ascii")
+
+            print(json.dumps({
+                "available": True,
+                "ca_crt_b64": base64.b64encode(ca_crt_pem).decode("ascii"),
+                "ca_thumbprint": ca_thumb,
+                "pfx_b64": pfx_b64,
+                "pfx_pass": pfx_pass,
+                "leaf_thumbprint": leaf_thumb,
+            }))
+          - "{{ win_ad_ldaps_cert_manager_namespace }}"
+          - "{{ win_ad_ldaps_cert_manager_issuer }}"
+          - "{{ win_ad_ldaps_cert_name }}"
+          - "{{ win_ad_ldaps_cert_secret_name }}"
+          - "{{ win_ad_ldaps_fqdn }}"
+          - "{{ inventory_hostname }}"
+          - "{{ win_ad_domain_name }}"
+          - "{{ ansible_host | default('') }}"
+          - "{{ win_ad_ldaps_cert_duration }}"
+          - "{{ win_ad_ldaps_cert_renew_before }}"
+      register: _win_ad_ldaps_bundle_cmd
+      changed_when: false
+
+    - name: Parse HomeLab LDAPS certificate bundle
+      no_log: true
+      ansible.builtin.set_fact:
+        _win_ad_ldaps_bundle: "{{ _win_ad_ldaps_bundle_cmd.stdout | default('{}') | from_json }}"
+
+    - name: Skip LDAPS configuration when HomeLab cert-manager is not reachable yet
+      ansible.builtin.debug:
+        msg: >-
+          Skipping LDAPS certificate setup: cert-manager ClusterIssuer '{{ win_ad_ldaps_cert_manager_issuer }}'
+          is not reachable on '{{ win_ad_ldaps_k8s_host }}' yet. Re-run DomainController.yml after CertManager is active.
+      when: not (_win_ad_ldaps_bundle.available | default(false) | bool)
+
+    - name: Install HomeLab Root CA and LDAPS certificate in Domain Controller certificate store and reload NTDS
+      when: _win_ad_ldaps_bundle.available | default(false) | bool
+      no_log: true
+      ansible.windows.win_powershell:
+        parameters:
+          CaCrtB64: "{{ _win_ad_ldaps_bundle.ca_crt_b64 }}"
+          CaThumbprint: "{{ _win_ad_ldaps_bundle.ca_thumbprint }}"
+          PfxB64: "{{ _win_ad_ldaps_bundle.pfx_b64 }}"
+          PfxPass: "{{ _win_ad_ldaps_bundle.pfx_pass }}"
+          LeafThumbprint: "{{ _win_ad_ldaps_bundle.leaf_thumbprint }}"
+          Fqdn: "{{ win_ad_ldaps_fqdn }}"
+        script: |
+          param(
+            [string]$CaCrtB64,
+            [string]$CaThumbprint,
+            [string]$PfxB64,
+            [string]$PfxPass,
+            [string]$LeafThumbprint,
+            [string]$Fqdn
+          )
+
+          $ErrorActionPreference = 'Stop'
+          $Ansible.Changed = $false
+          $tempDir = Join-Path $env:TEMP ("homelab-ldaps-" + [Guid]::NewGuid().ToString("N"))
+          New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
+
+          try {
+            # 1. Ensure HomeLab Root CA is trusted in LocalMachine\Root
+            $existingCa = Get-ChildItem -Path Cert:\LocalMachine\Root | Where-Object { $_.Thumbprint -eq $CaThumbprint }
+            if (-not $existingCa) {
+              $caFile = Join-Path $tempDir "homelab-root-ca.crt"
+              [IO.File]::WriteAllBytes($caFile, [Convert]::FromBase64String($CaCrtB64))
+              Import-Certificate -FilePath $caFile -CertStoreLocation Cert:\LocalMachine\Root | Out-Null
+              $Ansible.Changed = $true
+            }
+
+            # 2. Ensure LDAPS server certificate with private key is in LocalMachine\My
+            $existingLeaf = Get-ChildItem -Path Cert:\LocalMachine\My | Where-Object { $_.Thumbprint -eq $LeafThumbprint -and $_.HasPrivateKey }
+            if (-not $existingLeaf) {
+              $pfxFile = Join-Path $tempDir "ldaps.pfx"
+              [IO.File]::WriteAllBytes($pfxFile, [Convert]::FromBase64String($PfxB64))
+              $secPass = ConvertTo-SecureString -String $PfxPass -AsPlainText -Force
+              Import-PfxCertificate -FilePath $pfxFile -CertStoreLocation Cert:\LocalMachine\My -Password $secPass -Exportable | Out-Null
+              $Ansible.Changed = $true
+            }
+
+            # 3. Remove any superseded HomeLab LDAPS certificates for the same CN so AD DS picks the active one
+            $staleCerts = Get-ChildItem -Path Cert:\LocalMachine\My | Where-Object {
+              $_.Subject -eq "CN=$Fqdn" -and $_.Thumbprint -ne $LeafThumbprint
+            }
+            foreach ($stale in $staleCerts) {
+              Remove-Item -Path ("Cert:\LocalMachine\My\" + $stale.Thumbprint) -Force
+              $Ansible.Changed = $true
+            }
+
+            # 4. Trigger AD DS (NTDS) to reload its LDAPS server certificate immediately without reboot
+            if ($Ansible.Changed) {
+              Add-Type -AssemblyName System.DirectoryServices.Protocols
+              $ldapId = New-Object System.DirectoryServices.Protocols.LdapDirectoryIdentifier("localhost", 389)
+              $conn = New-Object System.DirectoryServices.Protocols.LdapConnection($ldapId)
+              $conn.SessionOptions.ProtocolVersion = 3
+              $conn.AuthType = [System.DirectoryServices.Protocols.AuthType]::Negotiate
+              $conn.Bind()
+              $modReq = New-Object System.DirectoryServices.Protocols.ModifyRequest(
+                "",
+                [System.DirectoryServices.Protocols.DirectoryAttributeOperation]::Add,
+                "renewServerCertificate",
+                "1"
+              )
+              $conn.SendRequest($modReq) | Out-Null
+              $conn.Dispose()
+            }
+          } finally {
+            Remove-Item -Path $tempDir -Recurse -Force -ErrorAction SilentlyContinue
+          }
+      register: _win_ad_ldaps_install
+
+    - name: Verify LDAPS (TCP/636) TLS handshake on Domain Controller using HomeLab Root CA
+      delegate_to: "{{ win_ad_ldaps_k8s_host }}"
+      become: false
+      when: _win_ad_ldaps_bundle.available | default(false) | bool
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - |
+            import os
+            import socket
+            import ssl
+            import sys
+            import time
+
+            dc_ip, fqdn = sys.argv[1:3]
+            ca_file = "/etc/kubernetes/homelab-root-ca.crt"
+            ctx = ssl.create_default_context()
+            if os.path.isfile(ca_file):
+                ctx.load_verify_locations(cafile=ca_file)
+
+            last_err = ""
+            for _ in range(10):
+                try:
+                    with socket.create_connection((dc_ip, 636), timeout=5) as sock:
+                        with ctx.wrap_socket(sock, server_hostname=dc_ip) as ssock:
+                            print("LDAPS_OK", ssock.version())
+                            sys.exit(0)
+                except Exception as exc:
+                    last_err = str(exc)
+                    time.sleep(2)
+            raise SystemExit(f"LDAPS TLS handshake to {dc_ip}:636 failed: {last_err}")
+          - "{{ ansible_host }}"
+          - "{{ win_ad_ldaps_fqdn }}"
+      changed_when: false
+
+- name: Report Active Directory setup summary
+  ansible.builtin.debug:
+    msg: >-
+      Active Directory forest '{{ win_ad_domain_name }}' (NetBIOS: {{ win_ad_netbios_name }}) is active on {{ inventory_hostname }}
+      (LDAPS TCP/636 via {{ win_ad_ldaps_cert_manager_issuer }}: {{ (_win_ad_ldaps_bundle.available | default(false)) if (win_ad_ldaps_enabled | bool) else false }}).

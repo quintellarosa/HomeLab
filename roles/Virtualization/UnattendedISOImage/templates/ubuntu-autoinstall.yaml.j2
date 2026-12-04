@@ -1,0 +1,32 @@
+#cloud-config
+# Managed by Ansible (UnattendedISOImage role) - HomeLab Subiquity Autoinstall ({{ _iso_item.output }})
+autoinstall:
+  version: 1
+  locale: {{ unattended_iso_locale }}
+  keyboard:
+    layout: {{ unattended_iso_keyboard_layout }}
+  timezone: {{ unattended_iso_timezone }}
+  identity:
+    hostname: ubuntu-homelab
+    username: {{ unattended_iso_linux_user }}
+    password: "{{ _unattended_iso_linux_pw_hash }}"
+  ssh:
+    install-server: true
+    allow-pw: true
+{% if _unattended_iso_ssh_pubkey | length > 0 %}
+    authorized-keys:
+      - "{{ _unattended_iso_ssh_pubkey | trim }}"
+{% endif %}
+  storage:
+    layout:
+      name: lvm
+  apt:
+    fallback: offline-install
+  late-commands:
+    - >-
+      curtin in-target -- sh -c 'printf "%s ALL=(ALL) NOPASSWD:ALL\n" "{{ unattended_iso_linux_user }}" > /etc/sudoers.d/90-{{ unattended_iso_linux_user }} && chmod 0440 /etc/sudoers.d/90-{{ unattended_iso_linux_user }}'
+    - >-
+      curtin in-target -- sh -c 'systemctl enable ssh && (apt-get update && apt-get install -y qemu-guest-agent sudo && systemctl enable qemu-guest-agent || true) && ( [ -x /usr/bin/sudo.ws ] && update-alternatives --set sudo /usr/bin/sudo.ws || true )'
+    - >-
+      sh -c 'CFG_DEV="$(blkid -L HOMELABCFG 2>/dev/null || true)"; if [ -n "$CFG_DEV" ]; then mkdir -p /target/mnt/homelabcfg && mount -o ro "$CFG_DEV" /target/mnt/homelabcfg && ( [ -f /target/mnt/homelabcfg/apply-network.sh ] && curtin in-target -- /bin/sh /mnt/homelabcfg/apply-network.sh || true ) && umount /target/mnt/homelabcfg && rmdir /target/mnt/homelabcfg; fi'
+  shutdown: reboot

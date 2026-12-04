@@ -1,0 +1,392 @@
+---
+# Serial builder for a single OS ISO entry (_iso_item)
+
+- name: "Download public source ISO for {{ _iso_item.output }}"
+  when:
+    - _iso_item.needs_download | bool
+    - not ansible_check_mode
+  block:
+    - name: Ensure target ISO folder exists before public download
+      ansible.builtin.file:
+        path: "{{ _iso_item.folder }}"
+        state: directory
+        owner: "{{ unattended_iso_owner }}"
+        group: "{{ unattended_iso_owner }}"
+        mode: "0755"
+
+    - name: "Download {{ _iso_item.download_url }}"
+      ansible.builtin.get_url:
+        url: "{{ _iso_item.download_url }}"
+        dest: "{{ _iso_item.source_path }}"
+        owner: "{{ unattended_iso_owner }}"
+        group: "{{ unattended_iso_owner }}"
+        mode: "0644"
+
+- name: "Prepare staging directory for {{ _iso_item.output }}"
+  ansible.builtin.set_fact:
+    _iso_stage_dir: "{{ unattended_iso_work_dir }}/{{ _iso_item.catalog_id | regex_replace('[^A-Za-z0-9._-]', '_') }}"
+
+- name: "Ensure clean staging directory for {{ _iso_item.output }}"
+  when: not ansible_check_mode
+  ansible.builtin.file:
+    path: "{{ _iso_stage_dir }}"
+    state: "{{ item }}"
+    owner: root
+    group: root
+    mode: "0700"
+  loop:
+    - absent
+    - directory
+
+- name: "Render Windows unattended files for {{ _iso_item.output }}"
+  when:
+    - _iso_item.builder == 'windows'
+    - not ansible_check_mode
+  no_log: true
+  block:
+    - name: Ensure Windows OEM staging directory exists
+      ansible.builtin.file:
+        path: "{{ _iso_stage_dir }}/OEM"
+        state: directory
+        mode: "0755"
+
+    - name: Render Windows autounattend.xml
+      ansible.builtin.template:
+        src: windows-autounattend.xml.j2
+        dest: "{{ _iso_stage_dir }}/autounattend.xml"
+        mode: "0644"
+
+    - name: Render Windows firstboot.ps1
+      ansible.builtin.template:
+        src: windows-firstboot.ps1.j2
+        dest: "{{ _iso_stage_dir }}/OEM/firstboot.ps1"
+        mode: "0644"
+
+- name: "Render RedHat/Fedora Kickstart file for {{ _iso_item.output }}"
+  when:
+    - _iso_item.builder == 'kickstart'
+    - not ansible_check_mode
+  no_log: true
+  ansible.builtin.template:
+    src: redhat-ks.cfg.j2
+    dest: "{{ _iso_stage_dir }}/ks.cfg"
+    mode: "0644"
+
+- name: "Render Ubuntu Subiquity Autoinstall files for {{ _iso_item.output }}"
+  when:
+    - _iso_item.builder == 'autoinstall'
+    - not ansible_check_mode
+  no_log: true
+  block:
+    - name: Ensure Ubuntu nocloud staging directory exists
+      ansible.builtin.file:
+        path: "{{ _iso_stage_dir }}/nocloud"
+        state: directory
+        mode: "0755"
+
+    - name: Render Ubuntu autoinstall user-data
+      ansible.builtin.template:
+        src: ubuntu-autoinstall.yaml.j2
+        dest: "{{ _iso_stage_dir }}/nocloud/user-data"
+        mode: "0644"
+
+    - name: Create empty Ubuntu nocloud meta-data
+      ansible.builtin.copy:
+        content: ""
+        dest: "{{ _iso_stage_dir }}/nocloud/meta-data"
+        mode: "0644"
+
+- name: "Bake unattended ISO for {{ _iso_item.output }} (skip if already up to date)"
+  when: not ansible_check_mode
+  ansible.builtin.command:
+    argv:
+      - python3
+      - -c
+      - |
+        import hashlib
+        import json
+        import os
+        import pwd
+        import re
+        import shutil
+        import subprocess
+        import sys
+        import tempfile
+
+        (
+            builder,
+            src_iso,
+            out_iso,
+            meta_path,
+            stage_dir,
+            owner_name,
+            force_str,
+            include_virtio_str,
+            virtio_iso,
+            virtio_os_dir,
+        ) = sys.argv[1:11]
+
+        force_rebuild = force_str.lower() == "true"
+        include_virtio = include_virtio_str.lower() == "true"
+
+        if not os.path.isfile(src_iso):
+            raise SystemExit(f"Source ISO not found: {src_iso}")
+
+        src_st = os.stat(src_iso)
+        blkid_bin = shutil.which("blkid") or "/usr/sbin/blkid"
+        vol_label = subprocess.check_output(
+            [blkid_bin, "-o", "value", "-s", "LABEL", src_iso],
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ).strip()
+
+        # Compute deterministic hash of all rendered answer files in stage_dir
+        h = hashlib.sha256()
+        h.update(builder.encode("utf-8"))
+        if builder == "windows" and include_virtio and os.path.isfile(virtio_iso):
+            vst = os.stat(virtio_iso)
+            h.update(f"virtio:{vst.st_size}:{int(vst.st_mtime)}:{virtio_os_dir}".encode("utf-8"))
+        for root_dir, dirs, files in os.walk(stage_dir):
+            dirs.sort()
+            for fn in sorted(files):
+                fp = os.path.join(root_dir, fn)
+                rel = os.path.relpath(fp, stage_dir)
+                h.update(rel.encode("utf-8"))
+                with open(fp, "rb") as fh:
+                    h.update(fh.read())
+        config_sha = h.hexdigest()
+
+        desired_meta = {
+            "builder": builder,
+            "source_path": src_iso,
+            "source_size": src_st.st_size,
+            "source_mtime": int(src_st.st_mtime),
+            "volume_label": vol_label,
+            "config_sha256": config_sha,
+        }
+
+        if not force_rebuild and os.path.isfile(out_iso) and os.path.isfile(meta_path):
+            try:
+                with open(meta_path, "r", encoding="utf-8") as mf:
+                    existing_meta = json.load(mf)
+                if existing_meta == desired_meta:
+                    print("UNCHANGED")
+                    sys.exit(0)
+            except Exception:
+                pass
+
+        tmp_out = f"{out_iso}.tmp"
+        if os.path.exists(tmp_out):
+            os.remove(tmp_out)
+
+        def run(cmd):
+            subprocess.check_call(cmd, stdout=subprocess.DEVNULL)
+
+        def xorriso_file_exists(iso_path, iso_rel):
+            proc = subprocess.run(
+                ["xorriso", "-return_with", "SORRY", "32", "-indev", iso_path, "-ls", iso_rel],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+            )
+            return proc.returncode == 0 and bool(proc.stdout.strip())
+
+        def xorriso_extract(iso_path, iso_rel, dest_file):
+            subprocess.check_call(
+                ["xorriso", "-osirrox", "on", "-indev", iso_path, "-extract", iso_rel, dest_file],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+
+        if builder == "kickstart":
+            if not vol_label:
+                raise SystemExit(f"Could not read ISO volume label from {src_iso}")
+            ks_arg = f"inst.ks=hd:LABEL={vol_label}:/ks.cfg"
+            xor_args = [
+                "xorriso",
+                "-indev", src_iso,
+                "-outdev", tmp_out,
+                "-boot_image", "any", "replay",
+                "-map", os.path.join(stage_dir, "ks.cfg"), "/ks.cfg",
+            ]
+            for grub_iso_path in ("/EFI/BOOT/grub.cfg", "/boot/grub2/grub.cfg"):
+                if xorriso_file_exists(src_iso, grub_iso_path):
+                    local_grub = os.path.join(stage_dir, grub_iso_path.strip("/").replace("/", "_"))
+                    xorriso_extract(src_iso, grub_iso_path, local_grub)
+                    with open(local_grub, "r", encoding="utf-8") as gf:
+                        text = gf.read()
+                    text = re.sub(r'(?m)^set default=.*$', 'set default="0"', text)
+                    text = re.sub(r'(?m)^set timeout=.*$', 'set timeout=3', text)
+                    patched_lines = []
+                    patched_first = False
+                    for line in text.splitlines():
+                        if not patched_first and re.match(r'^\s*linux(efi)?\s+', line) and "rd.live.check" not in line and "inst.rescue" not in line:
+                            if "inst.ks=" not in line:
+                                line = f"{line} {ks_arg}"
+                            patched_first = True
+                        patched_lines.append(line)
+                    with open(local_grub, "w", encoding="utf-8") as gf:
+                        gf.write("\n".join(patched_lines) + "\n")
+                    xor_args += ["-update", local_grub, grub_iso_path]
+
+            if xorriso_file_exists(src_iso, "/isolinux/isolinux.cfg"):
+                local_iso = os.path.join(stage_dir, "isolinux.cfg")
+                xorriso_extract(src_iso, "/isolinux/isolinux.cfg", local_iso)
+                with open(local_iso, "r", encoding="utf-8") as sf:
+                    text = sf.read()
+                text = re.sub(r'(?m)^timeout\s+\d+', 'timeout 30', text)
+                lines = []
+                in_linux = False
+                patched_append = False
+                for line in text.splitlines():
+                    if re.match(r'^\s*label\s+linux\b', line):
+                        in_linux = True
+                    elif re.match(r'^\s*label\s+', line):
+                        in_linux = False
+                    if in_linux and not patched_append and re.match(r'^\s*append\s+', line):
+                        if "inst.ks=" not in line:
+                            line = f"{line} {ks_arg}"
+                        patched_append = True
+                    lines.append(line)
+                with open(local_iso, "w", encoding="utf-8") as sf:
+                    sf.write("\n".join(lines) + "\n")
+                xor_args += ["-update", local_iso, "/isolinux/isolinux.cfg"]
+
+            run(xor_args)
+
+        elif builder == "autoinstall":
+            local_grub = os.path.join(stage_dir, "ubuntu_grub.cfg")
+            xorriso_extract(src_iso, "/boot/grub/grub.cfg", local_grub)
+            with open(local_grub, "r", encoding="utf-8") as gf:
+                text = gf.read()
+            text = re.sub(r'(?m)^set timeout=.*$', 'set timeout=3', text)
+            patched_lines = []
+            patched_first = False
+            for line in text.splitlines():
+                if not patched_first and re.match(r'^\s*linux\s+/casper/', line):
+                    if "autoinstall" not in line:
+                        if "---" in line:
+                            line = line.replace("---", 'autoinstall "ds=nocloud;s=/cdrom/nocloud/" ---', 1)
+                        else:
+                            line = f'{line} autoinstall "ds=nocloud;s=/cdrom/nocloud/"'
+                    patched_first = True
+                patched_lines.append(line)
+            with open(local_grub, "w", encoding="utf-8") as gf:
+                gf.write("\n".join(patched_lines) + "\n")
+
+            run([
+                "xorriso",
+                "-indev", src_iso,
+                "-outdev", tmp_out,
+                "-boot_image", "any", "replay",
+                "-map", os.path.join(stage_dir, "nocloud"), "/nocloud",
+                "-update", local_grub, "/boot/grub/grub.cfg",
+            ])
+
+        elif builder == "windows":
+            mnt_src = tempfile.mkdtemp(prefix="homelab-win-src-")
+            mnt_vio = tempfile.mkdtemp(prefix="homelab-win-vio-")
+            src_mounted = False
+            vio_mounted = False
+            try:
+                run(["mount", "-o", "loop,ro", src_iso, mnt_src])
+                src_mounted = True
+
+                # Extract VirtIO drivers + QEMU guest agent if virtio-win.iso is cached
+                if include_virtio and os.path.isfile(virtio_iso):
+                    run(["mount", "-o", "loop,ro", virtio_iso, mnt_vio])
+                    vio_mounted = True
+                    drv_root = os.path.join(stage_dir, "$WinPEDriver$")
+                    os.makedirs(drv_root, exist_ok=True)
+                    # Only stage core WinPE storage & network VirtIO drivers (Windows Setup auto-scans \$WinPEDriver$);
+                    # full guest tools (balloon, serial, GPU, etc.) are installed post-boot via virtio-win-gt-x64.msi.
+                    for drv in ("vioscsi", "viostor", "NetKVM"):
+                        candidate = os.path.join(mnt_vio, drv, virtio_os_dir, "amd64")
+                        if not os.path.isdir(candidate):
+                            candidate = os.path.join(mnt_vio, drv, "2k22", "amd64")
+                        if os.path.isdir(candidate):
+                            shutil.copytree(candidate, os.path.join(drv_root, drv), dirs_exist_ok=True)
+                    for msi_rel in ("virtio-win-gt-x64.msi", os.path.join("guest-agent", "qemu-ga-x86_64.msi")):
+                        msi_src = os.path.join(mnt_vio, msi_rel)
+                        if os.path.isfile(msi_src):
+                            shutil.copy2(msi_src, os.path.join(stage_dir, "OEM", os.path.basename(msi_rel)))
+
+                # Locate BIOS and noprompt UEFI boot images case-insensitively inside mounted Windows ISO
+                def find_ci(base_dir, rel_parts):
+                    cur = base_dir
+                    actual_parts = []
+                    for part in rel_parts:
+                        entries = {e.lower(): e for e in os.listdir(cur)}
+                        if part.lower() not in entries:
+                            return None
+                        actual = entries[part.lower()]
+                        cur = os.path.join(cur, actual)
+                        actual_parts.append(actual)
+                    return "/".join(actual_parts)
+
+                bios_boot = find_ci(mnt_src, ["boot", "etfsboot.com"])
+                efi_boot = (
+                    find_ci(mnt_src, ["efi", "microsoft", "boot", "efisys_noprompt.bin"])
+                    or find_ci(mnt_src, ["efi", "microsoft", "boot", "efisys.bin"])
+                )
+                if not bios_boot or not efi_boot:
+                    raise SystemExit(f"Could not find Windows boot images in {src_iso} (bios={bios_boot}, efi={efi_boot})")
+
+                mkisofs_cmd = [
+                    "xorriso", "-as", "mkisofs",
+                    "-iso-level", "3",
+                    "-J", "-joliet-long",
+                    "-relaxed-filenames",
+                    "-V", (vol_label or "WINDOWS_UNATTENDED")[:32],
+                    "-b", bios_boot,
+                    "-no-emul-boot",
+                    "-boot-load-size", "8",
+                    "-eltorito-alt-boot",
+                    "-e", efi_boot,
+                    "-no-emul-boot",
+                    "-o", tmp_out,
+                    mnt_src,
+                    stage_dir,
+                ]
+                run(mkisofs_cmd)
+            finally:
+                if vio_mounted:
+                    subprocess.call(["umount", mnt_vio], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                if src_mounted:
+                    subprocess.call(["umount", mnt_src], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                shutil.rmtree(mnt_vio, ignore_errors=True)
+                shutil.rmtree(mnt_src, ignore_errors=True)
+        else:
+            raise SystemExit(f"Unsupported ISO builder '{builder}' for {out_iso}")
+
+        os.replace(tmp_out, out_iso)
+        with open(meta_path, "w", encoding="utf-8") as mf:
+            json.dump(desired_meta, mf, indent=2)
+
+        try:
+            pw_ent = pwd.getpwnam(owner_name)
+            os.chown(out_iso, pw_ent.pw_uid, pw_ent.pw_gid)
+            os.chown(meta_path, pw_ent.pw_uid, pw_ent.pw_gid)
+        except KeyError:
+            pass
+        os.chmod(out_iso, 0o644)
+        os.chmod(meta_path, 0o644)
+        print("CHANGED")
+      - "{{ _iso_item.builder }}"
+      - "{{ _iso_item.source_path }}"
+      - "{{ _iso_item.output_path }}"
+      - "{{ _iso_item.meta_path }}"
+      - "{{ _iso_stage_dir }}"
+      - "{{ unattended_iso_owner }}"
+      - "{{ force | bool | string }}"
+      - "{{ unattended_iso_include_virtio | string }}"
+      - "{{ unattended_iso_virtio_cache_file }}"
+      - "{{ _iso_item.virtio_os_dir }}"
+  register: _iso_bake_result
+  changed_when: "'CHANGED' in _iso_bake_result.stdout"
+
+- name: "Clean up staging directory for {{ _iso_item.output }}"
+  when: not ansible_check_mode
+  ansible.builtin.file:
+    path: "{{ _iso_stage_dir }}"
+    state: absent

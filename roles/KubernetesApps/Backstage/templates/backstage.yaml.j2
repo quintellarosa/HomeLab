@@ -1,0 +1,356 @@
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ backstage_name }}-app-config
+  namespace: {{ backstage_namespace }}
+data:
+  app-config-homelab.yaml: |
+    app:
+      title: {{ backstage_app_title }}
+      baseUrl: https://{{ backstage_hostname }}
+    organization:
+      name: {{ backstage_org_name }}
+{% set _signin_providers = [] %}
+{% if _backstage_oidc_active | default(false) | bool %}
+{%   set _ = _signin_providers.append('oidc') %}
+{% endif %}
+{% if _backstage_gitlab_active | default(false) | bool %}
+{%   set _ = _signin_providers.append('gitlab') %}
+{% endif %}
+{% if (backstage_allow_guest_auth | bool) or (_signin_providers | length == 0) %}
+{%   set _ = _signin_providers.append('guest') %}
+{% endif %}
+{% if _signin_providers | length == 1 %}
+    signInPage: {{ _signin_providers[0] }}
+{% else %}
+    signInPage:
+{%   for _prov in _signin_providers %}
+      - {{ _prov }}
+{%   endfor %}
+{% endif %}
+    backend:
+      baseUrl: https://{{ backstage_hostname }}
+      listen:
+        port: {{ backstage_port }}
+      cors:
+        origin: https://{{ backstage_hostname }}
+        methods: [GET, HEAD, PATCH, POST, PUT, DELETE]
+        credentials: true
+      auth:
+        keys:
+          - secret: ${BACKEND_SECRET}
+      database:
+        client: pg
+        pluginDivisionMode: schema
+        ensureExists: false
+        ensureSchemaExists: true
+        connection:
+          host: ${POSTGRES_HOST}
+          port: ${POSTGRES_PORT}
+          user: ${POSTGRES_USER}
+          password: ${POSTGRES_PASSWORD}
+          database: ${POSTGRES_DB}
+{% if backstage_pg_sslmode == 'require' %}
+          ssl:
+            rejectUnauthorized: false
+{% elif backstage_pg_sslmode in ['verify-ca', 'verify-full'] %}
+          ssl:
+            rejectUnauthorized: true
+{% endif %}
+    auth:
+      environment: production
+      session:
+        secret: ${BACKEND_SECRET}
+      providers:
+{% if _backstage_oidc_active | default(false) | bool %}
+        oidc:
+          production:
+            metadataUrl: ${OIDC_METADATA_URL}
+            clientId: ${OIDC_CLIENT_ID}
+            clientSecret: ${OIDC_CLIENT_SECRET}
+            prompt: auto
+            signIn:
+              resolvers:
+                - resolver: preferredUsernameMatchingUserEntityName
+                  dangerouslyAllowSignInWithoutUserInCatalog: true
+{% endif %}
+{% if _backstage_gitlab_active | default(false) | bool %}
+        gitlab:
+          production:
+            clientId: ${GITLAB_CLIENT_ID}
+            clientSecret: ${GITLAB_CLIENT_SECRET}
+            audience: https://{{ backstage_gitlab_hostname }}
+            signIn:
+              resolvers:
+                - resolver: usernameMatchingUserEntityName
+                  dangerouslyAllowSignInWithoutUserInCatalog: true
+{% endif %}
+{% if (backstage_allow_guest_auth | bool) or ((not (_backstage_oidc_active | default(false) | bool)) and (not (_backstage_gitlab_active | default(false) | bool))) %}
+        guest:
+          dangerouslyAllowOutsideDevelopment: true
+{% endif %}
+{% if backstage_rbac_enabled | bool %}
+    permission:
+      enabled: true
+      rbac:
+        admin:
+          users:
+{%   for _admin in backstage_rbac_admin_users %}
+            - name: {{ _admin }}
+{%   endfor %}
+          superUsers:
+{%   for _admin in backstage_rbac_admin_users %}
+            - name: {{ _admin }}
+{%   endfor %}
+        pluginsWithPermission:
+          - catalog
+          - scaffolder
+          - permission
+{%   if _backstage_k8s_active | default(false) | bool %}
+          - kubernetes
+{%   endif %}
+{% endif %}
+{% if _backstage_k8s_active | default(false) | bool %}
+    kubernetes:
+      serviceLocatorMethod:
+        type: multiTenant
+      clusterLocatorMethods:
+        - type: config
+          clusters:
+            - url: {{ backstage_kubernetes_cluster_url }}
+              name: {{ backstage_kubernetes_cluster_name }}
+              title: {{ backstage_kubernetes_cluster_title }}
+              authProvider: serviceAccount
+              skipTLSVerify: false
+              skipMetricsLookup: {{ backstage_kubernetes_skip_metrics_lookup | bool | lower }}
+              serviceAccountToken: ${K8S_SERVICE_ACCOUNT_TOKEN}
+              caData: ${K8S_CLUSTER_CA_DATA}
+{%   if backstage_kubernetes_dashboard_url | default('') | length > 0 %}
+              dashboardUrl: {{ backstage_kubernetes_dashboard_url }}
+              dashboardApp: {{ backstage_kubernetes_dashboard_app }}
+{%   endif %}
+{%   if backstage_kubernetes_catalog_components_enabled | bool %}
+    catalog:
+      rules:
+        - allow: [System, Component, Resource, API, Group, User]
+      locations:
+        - type: file
+          target: /opt/app-root/src/homelab-catalog.yaml
+{%   endif %}
+{% endif %}
+    integrations:
+      gitlab:
+        - host: {{ backstage_gitlab_hostname }}
+          apiBaseUrl: https://{{ backstage_gitlab_hostname }}/api/v4
+{% if (_backstage_k8s_active | default(false) | bool) and (backstage_kubernetes_catalog_components_enabled | bool) %}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ backstage_name }}-homelab-catalog
+  namespace: {{ backstage_namespace }}
+data:
+  homelab-catalog.yaml: |
+    apiVersion: backstage.io/v1alpha1
+    kind: System
+    metadata:
+      name: homelab-kubernetes
+      title: HomeLab Kubernetes Platform
+      description: Self-hosted applications running on the {{ backstage_kubernetes_cluster_title }} Kubernetes cluster.
+    spec:
+      owner: group:default/guests
+{%   set _catalog_items = [
+       {'key': 'AWX', 'name': 'awx', 'title': 'AWX', 'ns': 'awx', 'url': 'https://awx.' ~ domain, 'desc': 'Ansible Automation Web UI'},
+       {'key': 'GitLab', 'name': 'gitlab', 'title': 'GitLab CE', 'ns': 'gitlab', 'url': 'https://gitlab.' ~ domain, 'desc': 'Self-hosted GitLab CE Omnibus'},
+       {'key': 'Keycloak', 'name': 'keycloak', 'title': 'Keycloak', 'ns': 'keycloak', 'url': 'https://keycloak.' ~ domain, 'desc': 'OIDC & Active Directory Identity Provider'},
+       {'key': 'Backstage', 'name': 'backstage', 'title': 'Backstage (RHDH)', 'ns': backstage_namespace, 'url': 'https://backstage.' ~ domain, 'desc': 'HomeLab Developer Portal'},
+       {'key': 'ArgoCD', 'name': 'argocd', 'title': 'Argo CD', 'ns': 'argocd', 'url': 'https://argocd.' ~ domain, 'desc': 'GitOps Continuous Delivery'},
+       {'key': 'Crossplane', 'name': 'crossplane', 'title': 'Crossplane', 'ns': 'crossplane-system', 'url': '', 'desc': 'Kubernetes Control Plane Framework'},
+       {'key': 'RomM', 'name': 'romm', 'title': 'RomM', 'ns': 'romm', 'url': 'https://romm.' ~ domain, 'desc': 'Retro Game Library Manager'},
+       {'key': 'Headlamp', 'name': 'headlamp', 'title': 'Headlamp', 'ns': 'headlamp', 'url': 'https://headlamp.' ~ domain, 'desc': 'Kubernetes Graphical Web UI'},
+       {'key': 'HubbleUI', 'name': 'hubble-ui', 'title': 'Cilium Hubble UI', 'ns': 'kube-system', 'url': 'https://hubble.' ~ domain, 'desc': 'Cilium eBPF Service & Network Flow Map'},
+       {'key': '_core', 'name': 'kube-system', 'title': 'Kubernetes Core (kube-system)', 'ns': 'kube-system', 'url': '', 'desc': 'Control plane, Cilium CNI, CoreDNS, and Hubble'}
+     ] %}
+{%   for _ci in _catalog_items %}
+{%     if _ci.key == '_core' or (deploys is not defined) or (deploys is not mapping) or (_ci.key in deploys) %}
+    ---
+    apiVersion: backstage.io/v1alpha1
+    kind: Component
+    metadata:
+      name: {{ _ci.name }}
+      title: {{ _ci.title }}
+      description: {{ _ci.desc }}
+      annotations:
+        backstage.io/kubernetes-namespace: {{ _ci.ns }}
+{%       if _ci.url | length > 0 %}
+      links:
+        - url: {{ _ci.url }}
+          title: Open {{ _ci.title }}
+{%       endif %}
+    spec:
+      type: service
+      lifecycle: production
+      owner: group:default/guests
+      system: homelab-kubernetes
+{%     endif %}
+{%   endfor %}
+{% endif %}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ backstage_name }}
+  namespace: {{ backstage_namespace }}
+  labels:
+    app: {{ backstage_name }}
+spec:
+  replicas: 1
+  revisionHistoryLimit: 2
+  selector:
+    matchLabels:
+      app: {{ backstage_name }}
+  template:
+    metadata:
+      labels:
+        app: {{ backstage_name }}
+    spec:
+{% if (backstage_rbac_enabled | bool) or (_backstage_k8s_active | default(false) | bool) %}
+      initContainers:
+        - name: install-dynamic-plugins
+          image: {{ backstage_image }}
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/sh
+            - -c
+            - >-
+              set -e;
+{%   if backstage_rbac_enabled | bool %}
+              cp -a /opt/app-root/src/dynamic-plugins/dist/backstage-community-plugin-rbac /dynamic-plugins-root/;
+{%   endif %}
+{%   if _backstage_k8s_active | default(false) | bool %}
+              cp -a /opt/app-root/src/dynamic-plugins/dist/backstage-plugin-kubernetes /dynamic-plugins-root/;
+              cp -a /opt/app-root/src/dynamic-plugins/dist/backstage-plugin-kubernetes-backend-dynamic /dynamic-plugins-root/;
+{%   endif %}
+              true
+          volumeMounts:
+            - name: dynamic-plugins-root
+              mountPath: /dynamic-plugins-root
+{% endif %}
+      containers:
+        - name: backstage
+          image: {{ backstage_image }}
+          imagePullPolicy: IfNotPresent
+          args:
+{% if (backstage_rbac_enabled | bool) or (_backstage_k8s_active | default(false) | bool) %}
+            - "--config"
+            - "app-config.dynamic-plugins.yaml"
+{% endif %}
+            - "--config"
+            - "/opt/app-root/src/app-config-homelab.yaml"
+          ports:
+            - name: http
+              containerPort: {{ backstage_port }}
+          envFrom:
+            - secretRef:
+                name: {{ backstage_name }}-secrets
+{% if _backstage_ca_cert_stat.stat.exists | default(false) %}
+          env:
+            - name: NODE_EXTRA_CA_CERTS
+              value: "/etc/backstage-ca/homelab-root-ca.crt"
+{% endif %}
+          volumeMounts:
+            - name: app-config
+              mountPath: /opt/app-root/src/app-config-homelab.yaml
+              subPath: app-config-homelab.yaml
+              readOnly: true
+{% if (_backstage_k8s_active | default(false) | bool) and (backstage_kubernetes_catalog_components_enabled | bool) %}
+            - name: homelab-catalog
+              mountPath: /opt/app-root/src/homelab-catalog.yaml
+              subPath: homelab-catalog.yaml
+              readOnly: true
+{% endif %}
+            - name: dynamic-plugins-root
+              mountPath: /opt/app-root/src/dynamic-plugins-root
+{% if _backstage_ca_cert_stat.stat.exists | default(false) %}
+            - name: homelab-ca
+              mountPath: /etc/backstage-ca
+              readOnly: true
+{% endif %}
+          startupProbe:
+            httpGet:
+              path: /
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 30
+          readinessProbe:
+            httpGet:
+              path: /
+              port: http
+            periodSeconds: 15
+            timeoutSeconds: 5
+            failureThreshold: 6
+          livenessProbe:
+            httpGet:
+              path: /
+              port: http
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 6
+      volumes:
+        - name: app-config
+          configMap:
+            name: {{ backstage_name }}-app-config
+{% if (_backstage_k8s_active | default(false) | bool) and (backstage_kubernetes_catalog_components_enabled | bool) %}
+        - name: homelab-catalog
+          configMap:
+            name: {{ backstage_name }}-homelab-catalog
+{% endif %}
+        - name: dynamic-plugins-root
+          emptyDir: {}
+{% if _backstage_ca_cert_stat.stat.exists | default(false) %}
+        - name: homelab-ca
+          secret:
+            secretName: {{ backstage_ca_secret_name }}
+{% endif %}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ backstage_name }}
+  namespace: {{ backstage_namespace }}
+spec:
+  type: ClusterIP
+  selector:
+    app: {{ backstage_name }}
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ backstage_name }}-ingress
+  namespace: {{ backstage_namespace }}
+  annotations:
+    cert-manager.io/cluster-issuer: {{ backstage_cert_manager_issuer }}
+spec:
+  ingressClassName: {{ backstage_ingress_class_name }}
+  tls:
+    - hosts:
+        - {{ backstage_hostname }}
+      secretName: {{ backstage_tls_secret_name }}
+  rules:
+    - host: {{ backstage_hostname }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ backstage_name }}
+                port:
+                  number: 80

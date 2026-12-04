@@ -1,0 +1,63 @@
+---
+# Dynamic Kubernetes cluster workload dispatcher driven by inventory 'deploys'
+# Reads the target cluster's 'deploys' mapping from inventory.yml and invokes each
+# declared application role in dependency-safe order (inventory prevails).
+
+- name: Skip Deploys when no 'deploys' dictionary is defined for this cluster
+  ansible.builtin.debug:
+    msg: "No 'deploys' dictionary defined in inventory for {{ inventory_hostname }}; skipping cluster app deployments."
+  when: deploys is not defined or deploys is not mapping or (deploys | length) == 0
+
+- name: Build ordered list of Kubernetes application roles from inventory 'deploys'
+  when:
+    - deploys is defined
+    - deploys is mapping
+    - (deploys | length) > 0
+  block:
+    - name: Resolve dependency-ordered role list from cluster 'deploys'
+      ansible.builtin.set_fact:
+        _k8s_deploys_roles: >-
+          {%- set role_map = {
+                'AWX': ['AWXOperator', 'AWX'],
+                'GitLab': ['GitLabCEOmnibus'],
+                'GitLabCEOmnibus': ['GitLabCEOmnibus'],
+                'Keycloak': ['Keycloak'],
+                'Backstage': ['Backstage'],
+                'ArgoCD': ['ArgoCD'],
+                'Crossplane': ['Crossplane'],
+                'RomM': ['RomM'],
+                'Headlamp': ['Headlamp'],
+                'HubbleUI': ['HubbleUI']
+              } -%}
+          {%- set priority = ['AWX', 'GitLab', 'GitLabCEOmnibus', 'Keycloak', 'Headlamp', 'HubbleUI', 'Backstage', 'ArgoCD', 'Crossplane', 'RomM'] -%}
+          {%- set ordered_keys = [] -%}
+          {%- for k in priority -%}
+            {%- if k in deploys -%}
+              {%- set _ = ordered_keys.append(k) -%}
+            {%- endif -%}
+          {%- endfor -%}
+          {%- for k in deploys.keys() -%}
+            {%- if k not in ordered_keys -%}
+              {%- set _ = ordered_keys.append(k) -%}
+            {%- endif -%}
+          {%- endfor -%}
+          {%- set out = [] -%}
+          {%- for k in ordered_keys -%}
+            {%- for r in (role_map[k] if k in role_map else [k]) -%}
+              {%- if r not in out -%}
+                {%- set _ = out.append(r) -%}
+              {%- endif -%}
+            {%- endfor -%}
+          {%- endfor -%}
+          {{ out }}
+
+    - name: Report Kubernetes cluster deployments resolved from inventory
+      ansible.builtin.debug:
+        msg: "Deploying cluster '{{ k8s_cluster | default(inventory_hostname) }}' workloads from inventory: {{ _k8s_deploys_roles | join(', ') }}."
+
+    - name: Include each declared Kubernetes application role in order
+      ansible.builtin.include_role:
+        name: "{{ _k8s_deploy_role }}"
+      loop: "{{ _k8s_deploys_roles }}"
+      loop_control:
+        loop_var: _k8s_deploy_role

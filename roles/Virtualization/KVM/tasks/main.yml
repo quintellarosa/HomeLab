@@ -1,0 +1,144 @@
+---
+- name: Ensure OS family is supported by KVM role
+  ansible.builtin.assert:
+    that:
+      - ansible_facts['os_family'] in ['Debian', 'RedHat', 'Suse']
+    fail_msg: "Unsupported OS family '{{ ansible_facts['os_family'] }}' for KVM role (supported: Debian, RedHat, Suse)."
+
+- name: Install KVM, QEMU, libvirt, and virt-manager packages
+  ansible.builtin.package:
+    name: "{{ kvm_packages }}"
+    state: present
+
+- name: Check libvirt daemon configuration files
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  register: _kvm_libvirt_confs
+  loop:
+    - /etc/libvirt/libvirtd.conf
+    - /etc/libvirt/virtqemud.conf
+
+- name: Configure unix_sock_group for libvirt daemons
+  ansible.builtin.lineinfile:
+    path: "{{ item.item }}"
+    regexp: '^#?\s*unix_sock_group\s*='
+    line: 'unix_sock_group = "libvirt"'
+  loop: "{{ _kvm_libvirt_confs.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+  when: item.stat.exists
+  notify: Restart libvirt
+
+- name: Configure unix_sock_rw_perms for libvirt daemons
+  ansible.builtin.lineinfile:
+    path: "{{ item.item }}"
+    regexp: '^#?\s*unix_sock_rw_perms\s*='
+    line: 'unix_sock_rw_perms = "0770"'
+  loop: "{{ _kvm_libvirt_confs.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+  when: item.stat.exists
+  notify: Restart libvirt
+
+- name: Check if Polkit rules directory exists
+  ansible.builtin.stat:
+    path: /etc/polkit-1/rules.d
+  register: _kvm_polkit_dir
+
+- name: Allow libvirt group members passwordless access via Polkit
+  ansible.builtin.copy:
+    dest: /etc/polkit-1/rules.d/50-libvirt.rules
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      polkit.addRule(function(action, subject) {
+          if (action.id == "org.libvirt.unix.manage" &&
+              subject.isInGroup("libvirt")) {
+              return polkit.Result.YES;
+          }
+      });
+  when: _kvm_polkit_dir.stat.exists
+
+- name: Gather systemd service facts for libvirt
+  ansible.builtin.service_facts:
+
+- name: Determine whether modular libvirt sockets are active
+  ansible.builtin.set_fact:
+    _kvm_use_modular_daemons: >-
+      {{
+        ('virtqemud.socket' in ansible_facts.services and ansible_facts.services['virtqemud.socket'].status | default('') == 'enabled')
+        or ('libvirtd.service' not in ansible_facts.services)
+      }}
+
+- name: Enable and start monolithic libvirtd service
+  ansible.builtin.systemd_service:
+    name: libvirtd.service
+    enabled: true
+    state: started
+  when:
+    - not (_kvm_use_modular_daemons | bool)
+    - "'libvirtd.service' in ansible_facts.services"
+
+- name: Enable and start modular libvirt sockets
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+    enabled: true
+    state: started
+  loop:
+    - virtqemud.socket
+    - virtnetworkd.socket
+    - virtstoraged.socket
+  when:
+    - _kvm_use_modular_daemons | bool
+    - item in ansible_facts.services
+
+- name: Read existing system groups
+  ansible.builtin.getent:
+    database: group
+
+- name: Add target user to KVM and libvirt groups
+  ansible.builtin.user:
+    name: "{{ kvm_user }}"
+    groups: "{{ kvm_user_groups | select('in', ansible_facts.getent_group) | list }}"
+    append: true
+  register: _kvm_user_groups
+  when:
+    - kvm_user | default('') | length > 0
+    - (kvm_user_groups | select('in', ansible_facts.getent_group) | list) | length > 0
+
+- name: Remind user to re-login for new libvirt/kvm group membership
+  ansible.builtin.debug:
+    msg: >-
+      Added '{{ kvm_user }}' to KVM/libvirt groups ({{ kvm_user_groups | join(', ') }}).
+      Log out and log back in (or reboot) for Virtual Machine Manager to connect without sudo.
+  when: _kvm_user_groups is changed
+
+- name: Configure libvirt NAT networks declared in inventory 'create_networks'
+  ansible.builtin.include_tasks: network_one.yml
+  loop: "{{ kvm_networks_to_create }}"
+  loop_control:
+    loop_var: _kvm_net_name
+  when:
+    - kvm_enable_networks | bool
+    - (kvm_networks_to_create | default([]) | length) > 0
+
+- name: Configure PCI-Express passthrough (IOMMU and VFIO)
+  ansible.builtin.include_tasks: pcie_passthrough.yml
+  when: kvm_enable_pcie_passthrough | bool
+
+- name: Configure graceful VM shutdown on host poweroff / reboot
+  ansible.builtin.include_tasks: graceful_shutdown.yml
+  when: kvm_graceful_shutdown_enabled | bool
+
+- name: Check if /dev/kvm is present
+  ansible.builtin.stat:
+    path: /dev/kvm
+  register: _kvm_dev
+
+- name: Warn if hardware KVM acceleration is unavailable
+  ansible.builtin.debug:
+    msg: >-
+      /dev/kvm was not detected. KVM packages are installed, but hardware acceleration
+      requires enabling Intel VT-x / AMD-V in BIOS/UEFI (or nested virtualization if inside a VM).
+  when: not _kvm_dev.stat.exists
