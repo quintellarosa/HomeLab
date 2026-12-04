@@ -1,0 +1,8 @@
+---
+# Ansible Galaxy collections required by roles/WindowsServer/
+# AWX automatically installs these during Project Sync.
+# All Linux roles use ansible.builtin.* only and require no external collections.
+collections:
+  - name: ansible.windows
+  - name: community.windows
+  - name: microsoft.ad

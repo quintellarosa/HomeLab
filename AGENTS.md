@@ -38,9 +38,10 @@ This repository automates a personal HomeLab workstation (**Dell Precision 7550*
 - `all.children`:
   - `PhysicalMachines` (`virtual: false`) → `DellPrecision7550`
   - `VirtualMachines` (`virtual: true`) → `DomainController`, `LclLnxLabIPAM01`, `LclLnxLabPSQL01` (hardware specs + `nics:`)
-  - `UbuntuDesktops` / `FedoraWorkstations` → `DellPrecision7550` (`ansible_connection: local`, `ansible_become_exe` picks `sudo.ws` on Ubuntu 26.04)
+  - `UbuntuDesktops` / `FedoraWorkstations` → `DellPrecision7550` (dual-mode CLI/AWX: `ansible_connection` auto-switches to `ssh` when `awx_job_id` is defined and `local` on CLI; `ansible_become_exe` picks `sudo.ws` from target `os` metadata on Ubuntu 26+)
+  - `UbuntuServers` → dedicated group for Ubuntu 26.04+ Linux servers (`ansible_connection: ssh`; `EssentialTools` and `ubuntu-autoinstall.yaml.j2` install classic `sudo` and switch `/etc/alternatives/sudo` to `/usr/bin/sudo.ws`)
   - `LibvirtHypervisors` → `DellPrecision7550` (`create_networks: ["lab01"]`)
-  - `WindowsDomainServices` → `DomainController` (`ansible_host: "{{ networks[nics.nic01.source].dns.primary }}"`, SSH + PowerShell, `Administrator`, `~/.ssh/id_ed25519`)
+  - `WindowsDomainServices` → `DomainController` (`ansible_host: "{{ networks[nics.nic01.source].dns.primary }}"`, SSH + PowerShell, `Administrator`, uses `~/.ssh/id_ed25519` on CLI and AWX Machine Credential in AWX; collections declared in `collections/requirements.yml`)
   - `PostgreSQL` → `DellPrecision7550`, `LclLnxLabPSQL01`
   - `pgAdmin` → `DellPrecision7550`
   - `KubernetesClusters` → `Precision7550` (`k8s_local_master` → `DellPrecision7550`, `allow_running_pods: true`, `bind_to_interface: "lab01"`, `deploys: {AWX, GitLab, Keycloak, Backstage, ArgoCD, Crossplane, RomM}`), `k8s_main`, `k8s_aws`.
@@ -73,12 +74,17 @@ Roles are grouped into category subdirectories resolved automatically via `roles
   ```bash
   ansible-playbook playbooks/CreateVMs.yml -K
   ```
+- `playbooks/RunRole.yml` (`hosts: "{{ target_hosts | default('none') }}"`, `become: "{{ run_become | default(true) | bool }}"`) — generic AWX-Survey-friendly playbook to run any role or comma-separated/list of roles (`target_roles`) on any host/group (e.g., `UbuntuServers`, `PostgreSQL`, `DellPrecision7550`):
+  ```bash
+  ansible-playbook playbooks/RunRole.yml -K --ask-vault-pass -e "target_hosts=UbuntuServers" -e "target_roles=EssentialTools,PostgreSQL"
+  ```
 
 ---
 
 ## Known Environment Gotchas & Lessons Learned
 
-- **Ubuntu 26.04 specifics**: Uses `dracut` (wrapped by `update-initramfs -u -k all` on Debian/Ubuntu — avoid `dracut --regenerate-all` which fails on orphaned `/lib/modules/*` dirs), `sudo-rs` default (`ansible_become_exe` selects `sudo.ws`), `containerd v2.4.2`, PostgreSQL 18, Python 3.14 (`crypt` removed — use `openssl passwd -6`).
+- **Ubuntu 26.04 specifics (Desktop & Server)**: Uses `dracut` (wrapped by `update-initramfs -u -k all` on Debian/Ubuntu — avoid `dracut --regenerate-all` which fails on orphaned `/lib/modules/*` dirs), `sudo-rs` default (`ansible.cfg` sets `become_flags = -S -n`, `UbuntuDesktops` selects `sudo.ws` from target `os` metadata, and `EssentialTools` + `ubuntu-autoinstall.yaml.j2` install classic `sudo` and run `update-alternatives --set sudo /usr/bin/sudo.ws`), `containerd v2.4.2`, PostgreSQL 18, Python 3.14 (`crypt` removed — use `openssl passwd -6`).
+- **AWX compatibility**: `collections/requirements.yml` installs Windows collections on AWX Project Sync; `inventory.yml` auto-switches `DellPrecision7550` (`local` → `ssh`) and `WindowsDomainServices` SSH key when `awx_job_id` is defined; pass `target_user` in AWX Inventory Vars or Extra Vars (with automatic fallback to `ansible_user`). Never add `roles/requirements.yml` without also setting `ANSIBLE_ROLES_PATH` in AWX.
 - **`psql` variable interpolation**: `psql -c` does NOT expand `:'var'` / `:"var"` placeholders; always pass SQL over stdin with `psql -f -`.
 - **Jinja2 templates & inline Python**:
   - Avoid `-%}` on indented YAML templates (Ansible has `trim_blocks=True` and `-%}` eats leading spaces).

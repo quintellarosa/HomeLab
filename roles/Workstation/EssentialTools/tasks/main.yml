@@ -3,3 +3,45 @@
   ansible.builtin.package:
     name: "{{ essential_tools_packages }}"
     state: present
+
+# Ubuntu 26.04+ (both Desktop and Server) defaults /usr/bin/sudo to sudo-rs, which alters
+# password prompts and error strings and breaks password-based Ansible/AWX become.
+# Installing the classic 'sudo' package (providing /usr/bin/sudo.ws) and switching the
+# Debian/Ubuntu alternative makes standard 'sudo' work reliably across CLI and AWX.
+- name: Ensure classic sudo (sudo.ws) is installed and active on Ubuntu 26+
+  when:
+    - ansible_facts['distribution'] == 'Ubuntu'
+    - (ansible_facts['distribution_major_version'] | int) >= 26
+  block:
+    - name: Install classic sudo package (provides /usr/bin/sudo.ws)
+      ansible.builtin.apt:
+        name: sudo
+        state: present
+
+    - name: Check whether /usr/bin/sudo.ws exists
+      ansible.builtin.stat:
+        path: /usr/bin/sudo.ws
+      register: _essential_tools_sudo_ws_stat
+
+    - name: Read current /usr/bin/sudo target
+      ansible.builtin.command:
+        argv:
+          - readlink
+          - -f
+          - /usr/bin/sudo
+      register: _essential_tools_sudo_target
+      changed_when: false
+      check_mode: false
+      when: _essential_tools_sudo_ws_stat.stat.exists
+
+    - name: Switch /etc/alternatives/sudo to /usr/bin/sudo.ws for Ansible/AWX compatibility
+      ansible.builtin.command:
+        argv:
+          - update-alternatives
+          - --set
+          - sudo
+          - /usr/bin/sudo.ws
+      when:
+        - _essential_tools_sudo_ws_stat.stat.exists
+        - (_essential_tools_sudo_target.stdout | default('') | trim) != '/usr/bin/sudo.ws'
+      changed_when: true

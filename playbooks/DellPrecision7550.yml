@@ -1,5 +1,10 @@
 ---
 # Post-install Dell Precision 7550 configuration (Debian, RedHat & SUSE families)
+# Run full stack:
+#   ansible-playbook playbooks/DellPrecision7550.yml -K --ask-vault-pass
+# Run specific roles via tags (CLI --tags or AWX Job Template Job Tags):
+#   ansible-playbook playbooks/DellPrecision7550.yml -K --ask-vault-pass --tags "pgAdmin"
+#   ansible-playbook playbooks/DellPrecision7550.yml -K --ask-vault-pass --tags "workstation"
 - name: Configure Dell Precision 7550
   hosts: DellPrecision7550
   become: true
@@ -13,27 +18,48 @@
         that:
           - ansible_facts['os_family'] in ['Debian', 'RedHat', 'Suse']
         fail_msg: "Unsupported OS family '{{ ansible_facts['os_family'] }}'. Supported families: Debian, RedHat, Suse."
+      tags: [always]
 
   roles:
-    - NetworkValidation
-    - EssentialTools
-    - UbuntuGnomeCustomization
-    - GoogleChrome
-    - GoogleAntigravityIDE
-    - Thunderbird
-    - InSync
-    - OpenLogi
-    - KVM
-    #- VM
+    - role: NetworkValidation
+      tags: [NetworkValidation, infrastructure]
+    - role: EssentialTools
+      tags: [EssentialTools, workstation]
+    - role: UbuntuGnomeCustomization
+      tags: [UbuntuGnomeCustomization, workstation]
+    - role: GoogleChrome
+      tags: [GoogleChrome, workstation]
+    - role: GoogleAntigravityIDE
+      tags: [GoogleAntigravityIDE, workstation]
+    - role: Thunderbird
+      tags: [Thunderbird, workstation]
+    - role: InSync
+      tags: [InSync, workstation]
+    - role: OpenLogi
+      tags: [OpenLogi, workstation]
+    - role: KVM
+      tags: [KVM, virtualization]
+    #- role: VM
+    #  tags: [VM, virtualization]
 
-    - Docker
-    - PostgreSQL
+    - role: Docker
+      tags: [Docker, infrastructure]
+    - role: PostgreSQL
+      tags: [PostgreSQL, db]
     - role: pgAdmin
       when: "'pgAdmin' in group_names"
-    - Master
-    - CNICilium
-    - MetalLB
-    - CertManager
-    - StorageClass
-    - SplitDNS
-    - Deploys
+      tags: [pgAdmin, db]
+    - role: Master
+      tags: [Master, k8s]
+    - role: CNICilium
+      tags: [CNICilium, k8s]
+    - role: MetalLB
+      tags: [MetalLB, k8s]
+    - role: CertManager
+      tags: [CertManager, k8s]
+    - role: StorageClass
+      tags: [StorageClass, k8s]
+    - role: SplitDNS
+      tags: [SplitDNS, infrastructure, k8s]
+    - role: Deploys
+      tags: [Deploys, k8s_apps]

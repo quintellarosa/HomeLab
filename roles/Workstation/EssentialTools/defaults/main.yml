@@ -8,6 +8,8 @@ essential_tools_os_packages:
     - vim
   RedHat:
     - vim-enhanced
+  Suse:
+    - vim
 
 essential_tools_packages: >-
   {{

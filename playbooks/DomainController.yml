@@ -5,16 +5,21 @@
   become: false
   gather_facts: true
   roles:
-    - NetworkValidation
+    - role: NetworkValidation
+      tags: [NetworkValidation, always]
 
 # Configure Windows Server 2025 Domain Controller core services (AD DS -> DNS -> DHCP)
 # Run with: ansible-playbook playbooks/DomainController.yml --ask-vault-pass
+# Single role via tags: ansible-playbook playbooks/DomainController.yml --ask-vault-pass --tags "DNS"
 - name: Configure Domain Controller (AD DS, DNS, and DHCP)
   hosts: WindowsDomainServices
   gather_facts: true
   vars_files:
     - ../vault/vault.yml
   roles:
-    - ActiveDirectoryDomainServices
-    - DNS
-    - DHCP
+    - role: ActiveDirectoryDomainServices
+      tags: [ActiveDirectoryDomainServices, adds]
+    - role: DNS
+      tags: [DNS, dns]
+    - role: DHCP
+      tags: [DHCP, dhcp]
