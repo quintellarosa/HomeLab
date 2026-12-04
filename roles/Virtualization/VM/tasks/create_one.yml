@@ -204,6 +204,16 @@
                 if os_ver:
                     candidates.append(f"debian{os_ver}")
                 candidates.extend(["debian12", "linux2024", "linux2022"])
+            elif any(x in os_name or x in os_mfg for x in ("opensuse", "suse")):
+                if "tumbleweed" in os_fam or "tumbleweed" in os_name:
+                    candidates.append("opensusetumbleweed")
+                if os_ver:
+                    candidates.append(f"opensuse{os_ver}")
+                candidates.extend(["opensuse15.6", "opensuse15.5", "opensusetumbleweed", "linux2024", "linux2022"])
+            elif any(x in os_name or x in os_fam or x in os_mfg for x in ("esxi", "vsphere", "vmware")):
+                candidates.extend(["linux2024", "linux2022", "generic"])
+            elif "openwrt" in os_name or "openwrt" in os_mfg:
+                candidates.extend(["linux2024", "linux2022", "generic"])
 
             osinfo_arg = "detect=on,require=off"
             for cand in candidates:
@@ -274,7 +284,24 @@
                     "bus": d_bus,
                     "qemu_size": f"{int(d_size_num)}{qemu_suffix}",
                     "size_gib": max(1, int(round(float(d_size_num) * gib_mult))),
+                    "import_from": "",
                 })
+
+            # Pre-baked disk images (e.g., OpenWRT .img) are imported into disk01 instead of attached as a CD-ROM
+            iso_is_disk_image = bool(iso_path) and iso_path.lower().endswith((".img", ".raw", ".qcow2"))
+            if iso_is_disk_image:
+                if not disks_plan:
+                    disks_plan.append({
+                        "key": "disk01",
+                        "path": os.path.join(disk_dir, f"{vm_name}-disk01.{default_disk_fmt}"),
+                        "format": default_disk_fmt,
+                        "bus": "virtio",
+                        "qemu_size": "1G",
+                        "size_gib": 1,
+                        "import_from": iso_path,
+                    })
+                else:
+                    disks_plan[0]["import_from"] = iso_path
 
             # 7. PCI passthrough device resolution + host root-disk & running-VM safety checks
             pci_cfg = spec.get("pci") or {}
@@ -606,7 +633,7 @@
                     boot_order_assigned = True
                 cmd.extend(["--hostdev", h_opt])
 
-            if iso_path:
+            if iso_path and not iso_is_disk_image:
                 cd_order = 2 if boot_order_assigned else 1
                 cmd.extend(["--disk", f"path={iso_path},device=cdrom,bus=sata,readonly=on,boot.order={cd_order}"])
 
@@ -988,6 +1015,41 @@
         label: "{{ item.item.path }} ({{ item.item.qemu_size }})"
       when:
         - not item.stat.exists
+        - (item.item.import_from | default('') | length) == 0
+        - not ansible_check_mode
+      changed_when: true
+
+    - name: "Import pre-baked disk image into virtual disk for VM '{{ _kvm_vm_name }}'"
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - |
+            import json
+            import subprocess
+            import sys
+
+            src_img, dst_path, dst_fmt, target_size = sys.argv[1:5]
+            subprocess.check_call(["qemu-img", "convert", "-O", dst_fmt, src_img, dst_path])
+            info = json.loads(subprocess.check_output(["qemu-img", "info", "--output=json", dst_path], text=True))
+            cur_bytes = int(info.get("virtual-size") or 0)
+            # Parse target_size (e.g., 1G, 20G, 512M, 1T) and only grow if larger than source image
+            mult = {"M": 1024**2, "G": 1024**3, "T": 1024**4}
+            unit = target_size[-1].upper()
+            if unit in mult:
+                want_bytes = int(target_size[:-1]) * mult[unit]
+                if want_bytes > cur_bytes:
+                    subprocess.check_call(["qemu-img", "resize", dst_path, target_size])
+          - "{{ item.item.import_from }}"
+          - "{{ item.item.path }}"
+          - "{{ item.item.format }}"
+          - "{{ item.item.qemu_size }}"
+      loop: "{{ _kvm_vm_disk_stats.results }}"
+      loop_control:
+        label: "{{ item.item.path }} <- {{ item.item.import_from }}"
+      when:
+        - not item.stat.exists
+        - (item.item.import_from | default('') | length) > 0
         - not ansible_check_mode
       changed_when: true
 

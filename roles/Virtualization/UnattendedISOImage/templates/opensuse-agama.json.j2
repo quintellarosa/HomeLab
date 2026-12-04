@@ -1,0 +1,39 @@
+{
+  "localization": {
+    "language": "{{ unattended_iso_locale }}",
+    "keyboard": "{{ unattended_iso_keyboard_layout }}",
+    "timezone": "{{ unattended_iso_timezone }}"
+  },
+  "hostname": {
+    "static": "opensuse-homelab"
+  },
+  "root": {
+    "password": "{{ _unattended_iso_linux_pw_hash }}",
+    "hashedPassword": true{% if _unattended_iso_ssh_pubkey | length > 0 %},
+    "sshPublicKey": "{{ _unattended_iso_ssh_pubkey | trim }}"{% endif %}
+  },
+  "user": {
+    "fullName": "{{ unattended_iso_linux_user }}",
+    "userName": "{{ unattended_iso_linux_user }}",
+    "password": "{{ _unattended_iso_linux_pw_hash }}",
+    "hashedPassword": true
+  },
+  "software": {
+    "packages": [
+      "openssh",
+      "sudo",
+      "python3",
+      "qemu-guest-agent",
+      "curl"
+    ]
+  },
+  "scripts": {
+    "post": [
+      {
+        "name": "homelab-post",
+        "chroot": true,
+        "content": "#!/bin/sh\nset -e\nprintf '%s ALL=(ALL) NOPASSWD:ALL\\n' '{{ unattended_iso_linux_user }}' > /etc/sudoers.d/90-{{ unattended_iso_linux_user }}\nchmod 0440 /etc/sudoers.d/90-{{ unattended_iso_linux_user }}\n{% if _unattended_iso_ssh_pubkey | length > 0 %}mkdir -p /home/{{ unattended_iso_linux_user }}/.ssh\nprintf '%s\\n' '{{ _unattended_iso_ssh_pubkey | trim }}' > /home/{{ unattended_iso_linux_user }}/.ssh/authorized_keys\nchmod 0700 /home/{{ unattended_iso_linux_user }}/.ssh\nchmod 0600 /home/{{ unattended_iso_linux_user }}/.ssh/authorized_keys\nchown -R {{ unattended_iso_linux_user }}:{{ unattended_iso_linux_user }} /home/{{ unattended_iso_linux_user }}/.ssh\n{% endif %}systemctl enable sshd || true\nsystemctl enable qemu-guest-agent || true\nCFG_DEV=\"$(blkid -L HOMELABCFG 2>/dev/null || true)\"\nif [ -n \"$CFG_DEV\" ]; then\n  mkdir -p /mnt/homelabcfg\n  if mount -o ro \"$CFG_DEV\" /mnt/homelabcfg; then\n    [ -f /mnt/homelabcfg/apply-network.sh ] && /bin/sh /mnt/homelabcfg/apply-network.sh || true\n    umount /mnt/homelabcfg || true\n  fi\n  rmdir /mnt/homelabcfg 2>/dev/null || true\nfi\n"
+      }
+    ]
+  }
+}

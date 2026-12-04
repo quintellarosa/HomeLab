@@ -1,0 +1,59 @@
+#!/bin/sh
+# Managed by Ansible (UnattendedISOImage role) - OpenWRT first-boot uci-defaults ({{ _iso_item.output }})
+# Runs once on first boot and is automatically removed by OpenWRT when it exits 0.
+
+# 1. Set root password hash (SHA-512)
+if [ -f /etc/shadow ]; then
+  PW_HASH='{{ _unattended_iso_linux_pw_hash }}'
+  awk -F: -v OFS=: -v h="$PW_HASH" '$1=="root"{$2=h}1' /etc/shadow > /etc/shadow.tmp && mv /etc/shadow.tmp /etc/shadow
+  chmod 0600 /etc/shadow
+fi
+
+# 2. Baseline hostname, timezone, and Dropbear SSH
+uci set system.@system[0].hostname='openwrt-homelab'
+uci set system.@system[0].zonename='{{ unattended_iso_timezone }}'
+uci set dropbear.@dropbear[0].PasswordAuth='on'
+uci set dropbear.@dropbear[0].RootPasswordAuth='on'
+uci commit system
+uci commit dropbear
+
+# 3. Apply HomeLab HOMELABCFG seed ISO network & hostname if attached
+CFG_MNT="/tmp/homelabcfg"
+mkdir -p "$CFG_MNT"
+for dev in /dev/sr0 /dev/sr1 /dev/cdrom /dev/vdb /dev/sdb; do
+  [ -b "$dev" ] || continue
+  if mount -t iso9660 -o ro "$dev" "$CFG_MNT" 2>/dev/null; then
+    if [ -f "$CFG_MNT/homelab-netcfg.json" ]; then
+      # Parse simple flat fields using jsonfilter (built into OpenWRT)
+      if command -v jsonfilter >/dev/null 2>&1; then
+        HN="$(jsonfilter -i "$CFG_MNT/homelab-netcfg.json" -e '@.hostname' 2>/dev/null || true)"
+        IP="$(jsonfilter -i "$CFG_MNT/homelab-netcfg.json" -e '@.nics[0].ip' 2>/dev/null || true)"
+        NM="$(jsonfilter -i "$CFG_MNT/homelab-netcfg.json" -e '@.nics[0].netmask' 2>/dev/null || true)"
+        GW="$(jsonfilter -i "$CFG_MNT/homelab-netcfg.json" -e '@.nics[0].gateway' 2>/dev/null || true)"
+        DNS1="$(jsonfilter -i "$CFG_MNT/homelab-netcfg.json" -e '@.nics[0].dns[0]' 2>/dev/null || true)"
+        DNS2="$(jsonfilter -i "$CFG_MNT/homelab-netcfg.json" -e '@.nics[0].dns[1]' 2>/dev/null || true)"
+        MODE="$(jsonfilter -i "$CFG_MNT/homelab-netcfg.json" -e '@.nics[0].mode' 2>/dev/null || true)"
+
+        [ -n "$HN" ] && uci set system.@system[0].hostname="$HN" && uci commit system
+        if [ "$MODE" = "static" ] && [ -n "$IP" ]; then
+          uci set network.lan.proto='static'
+          uci set network.lan.ipaddr="$IP"
+          [ -n "$NM" ] && uci set network.lan.netmask="$NM"
+          [ -n "$GW" ] && uci set network.lan.gateway="$GW"
+          if [ -n "$DNS1" ]; then
+            uci -q delete network.lan.dns || true
+            uci add_list network.lan.dns="$DNS1"
+            [ -n "$DNS2" ] && uci add_list network.lan.dns="$DNS2"
+          fi
+          uci commit network
+        fi
+      fi
+      umount "$CFG_MNT" 2>/dev/null || true
+      break
+    fi
+    umount "$CFG_MNT" 2>/dev/null || true
+  fi
+done
+rmdir "$CFG_MNT" 2>/dev/null || true
+
+exit 0

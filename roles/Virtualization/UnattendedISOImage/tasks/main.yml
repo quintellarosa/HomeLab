@@ -5,16 +5,15 @@
       - ansible_facts['os_family'] in ['Debian', 'RedHat', 'Suse']
     fail_msg: "Unsupported OS family '{{ ansible_facts['os_family'] }}' for UnattendedISOImage role (supported: Debian, RedHat, Suse)."
 
-- name: Verify global 'iso_images.catalog' is defined in inventory
+- name: Verify global 'iso_images.base_dir' is defined in inventory
   ansible.builtin.assert:
     that:
       - iso_images is defined
       - iso_images is mapping
-      - iso_images.catalog is defined
-      - iso_images.catalog is mapping
+      - (iso_images.base_dir | default('') | length) > 0
     fail_msg: >-
-      Global inventory variable 'iso_images.catalog' is missing.
-      Define 'iso_images' (base_dir + catalog) under 'all.vars' in inventory.yml.
+      Global inventory variable 'iso_images.base_dir' is missing.
+      Define 'iso_images.base_dir' under 'all.vars' in inventory.yml.
 
 - name: Install ISO remastering and metadata inspection tools
   ansible.builtin.package:
@@ -49,7 +48,7 @@
         else ''
       }}
 
-- name: Derive deterministic SHA-512 password hash for Linux unattended templates
+- name: Derive deterministic SHA-512 password hash for Linux/ESXi/OpenWRT unattended templates
   when: (unattended_iso_linux_password | length) > 0
   no_log: true
   ansible.builtin.command:
@@ -79,7 +78,7 @@
   ansible.builtin.set_fact:
     _unattended_iso_linux_pw_hash: "{{ _unattended_iso_linux_pw_hash_cmd.stdout | default('') | trim }}"
 
-- name: Discover ISOs in nested Manufacturer/Product/Family/Version/Architecture folders and apply filters
+- name: Auto-discover OS images in <base_dir>/<Manufacturer>/<Product>/<Family>/<Version>/<Architecture>/ and apply filters
   ansible.builtin.command:
     argv:
       - python3
@@ -90,20 +89,14 @@
         import os
         import re
         import shutil
+        import struct
         import subprocess
         import sys
+        import tempfile
+        import xml.etree.ElementTree as ET
 
-        (
-            catalog_json,
-            base_dir,
-            filters_json,
-            auto_dl_str,
-            force_str,
-        ) = sys.argv[1:6]
-
-        catalog_tree = json.loads(catalog_json)
+        base_dir, filters_json, force_str = sys.argv[1:4]
         filters = json.loads(filters_json)
-        auto_dl = auto_dl_str.lower() == "true"
         force_rebuild = force_str.lower() == "true"
 
         def norm_filter(val):
@@ -139,190 +132,267 @@
                 return [arch, "arm", "arm64", "aarch64"]
             return [arch]
 
-        # 1. Flatten 5-level catalog: Manufacturer -> Product -> Family -> Version -> Architecture
-        entries = []
-        for mfg, products in (catalog_tree or {}).items():
-            if not isinstance(products, dict):
-                continue
-            for prod, families in products.items():
-                if not isinstance(families, dict):
-                    continue
-                for fam, versions in families.items():
-                    if not isinstance(versions, dict):
-                        continue
-                    for ver, arches in versions.items():
-                        ver_str = str(ver)
-                        if not isinstance(arches, dict):
-                            continue
-                        for arch, cfg in arches.items():
-                            arch_str = str(arch)
-                            if not isinstance(cfg, dict):
-                                continue
-                            folder = os.path.join(base_dir, str(mfg), str(prod), str(fam), ver_str, arch_str)
-                            base_globs = cfg.get("source_globs") or []
-                            base_label_rx = cfg.get("label_regex") or ""
-                            base_builder = cfg.get("builder") or ""
-                            base_url = (cfg.get("url") or "").strip()
-                            base_prefix = (cfg.get("output_prefix") or "").strip()
+        def folder_ver_could_match(flt, ver_folder):
+            if flt == "*":
+                return True
+            fl = flt.lower()
+            vl = ver_folder.lower()
+            return match_val(flt, [ver_folder]) or fl.startswith(vl + ".") or vl.startswith(fl + ".")
 
-                            editions = cfg.get("editions")
-                            releases = cfg.get("releases")
-
-                            if isinstance(editions, dict) and editions:
-                                for ed_name, ed_cfg in editions.items():
-                                    ed_cfg = ed_cfg or {}
-                                    entries.append({
-                                        "manufacturer": str(mfg),
-                                        "product": str(prod),
-                                        "family": str(fam),
-                                        "version": ver_str,
-                                        "release": "",
-                                        "architecture": arch_str,
-                                        "edition": str(ed_name),
-                                        "folder": folder,
-                                        "builder": ed_cfg.get("builder") or base_builder,
-                                        "source_globs": ed_cfg.get("source_globs") or base_globs,
-                                        "label_regex": ed_cfg.get("label_regex") or base_label_rx,
-                                        "url": (ed_cfg.get("url") or base_url).strip(),
-                                        "output_prefix": (ed_cfg.get("output_prefix") or base_prefix).strip(),
-                                        "wim_image_name": ed_cfg.get("wim_image_name") or "",
-                                        "wim_index": ed_cfg.get("wim_index", 2),
-                                        "virtio_os_dir": ed_cfg.get("virtio_os_dir") or "2k25",
-                                    })
-                            elif isinstance(releases, dict) and releases:
-                                for rel_ver, rel_cfg in releases.items():
-                                    rel_cfg = rel_cfg or {}
-                                    entries.append({
-                                        "manufacturer": str(mfg),
-                                        "product": str(prod),
-                                        "family": str(fam),
-                                        "version": ver_str,
-                                        "release": str(rel_ver),
-                                        "architecture": arch_str,
-                                        "edition": "",
-                                        "folder": folder,
-                                        "builder": rel_cfg.get("builder") or base_builder,
-                                        "source_globs": rel_cfg.get("source_globs") or base_globs,
-                                        "label_regex": rel_cfg.get("label_regex") or base_label_rx,
-                                        "url": (rel_cfg.get("url") or base_url).strip(),
-                                        "output_prefix": (rel_cfg.get("output_prefix") or base_prefix).strip(),
-                                        "wim_image_name": "",
-                                        "wim_index": 2,
-                                        "virtio_os_dir": "",
-                                    })
-                            else:
-                                entries.append({
-                                    "manufacturer": str(mfg),
-                                    "product": str(prod),
-                                    "family": str(fam),
-                                    "version": ver_str,
-                                    "release": "",
-                                    "architecture": arch_str,
-                                    "edition": "",
-                                    "folder": folder,
-                                    "builder": base_builder,
-                                    "source_globs": base_globs,
-                                    "label_regex": base_label_rx,
-                                    "url": base_url,
-                                    "output_prefix": base_prefix,
-                                    "wim_image_name": "",
-                                    "wim_index": 2,
-                                    "virtio_os_dir": "",
-                                })
-
-        # 2. Apply all 6 filters (AND logic across manufacturer, product, family, version, architecture, edition)
-        filtered = []
-        filtered_out = []
-        for e in entries:
-            prod_cands = [e["product"], f"{e['manufacturer']} {e['product']}"]
-            ver_cands = [e["version"]] + ([e["release"]] if e["release"] else [])
-            ed_cands = [e["edition"]] if e["edition"] else []
-            ok = (
-                match_val(f_mfg, [e["manufacturer"]])
-                and match_val(f_prod, prod_cands)
-                and match_val(f_fam, [e["family"]])
-                and match_val(f_ver, ver_cands)
-                and match_val(f_arch, arch_aliases(e["architecture"]))
-                and (f_ed == "*" or match_val(f_ed, ed_cands))
-            )
-            if ok:
-                filtered.append(e)
-            else:
-                filtered_out.append(e)
-
-        # 3. Inspect each matched folder for unattended ISOs and source ISOs
         blkid_bin = shutil.which("blkid") or "/usr/sbin/blkid"
-        folder_cache = {}
 
-        def scan_folder(folder_path):
-            if folder_path in folder_cache:
-                return folder_cache[folder_path]
-            sources = []
-            unattended = []
-            if os.path.isdir(folder_path):
-                for fname in sorted(os.listdir(folder_path)):
-                    if not fname.lower().endswith(".iso"):
-                        continue
-                    fpath = os.path.join(folder_path, fname)
-                    if not os.path.isfile(fpath):
-                        continue
-                    fn_low = fname.lower()
-                    if fn_low == "virtio-win.iso":
-                        continue
-                    stem_low = fn_low[:-4].strip()
-                    if stem_low.endswith("unattended"):
-                        unattended.append({"path": fpath, "filename": fname})
-                    else:
-                        st = os.stat(fpath)
-                        label = ""
-                        try:
-                            label = subprocess.check_output(
-                                [blkid_bin, "-o", "value", "-s", "LABEL", fpath],
-                                stderr=subprocess.DEVNULL,
-                                text=True,
-                            ).strip()
-                        except Exception:
-                            pass
-                        sources.append({
-                            "path": fpath,
-                            "filename": fname,
-                            "mtime": st.st_mtime,
-                            "size": st.st_size,
-                            "label": label,
-                        })
-            res = {"sources": sources, "unattended": unattended}
-            folder_cache[folder_path] = res
-            return res
+        def read_iso_label(fpath):
+            try:
+                return subprocess.check_output(
+                    [blkid_bin, "-o", "value", "-s", "LABEL", fpath],
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                ).strip()
+            except Exception:
+                return ""
 
-        def detect_minor_version(major_ver, source_info):
-            if not source_info:
-                return major_ver
-            for text in (source_info.get("filename", ""), source_info.get("label", "")):
+        def read_iso_paths(fpath):
+            try:
+                out = subprocess.check_output(
+                    ["xorriso", "-indev", fpath, "-find", "/", "-maxdepth", "2"],
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                )
+            except Exception:
+                return set()
+            paths = set()
+            for line in out.splitlines():
+                line = line.strip()
+                if line.startswith("'") and line.endswith("'"):
+                    line = line[1:-1]
+                if line.startswith("/"):
+                    paths.add(line.lower())
+            return paths
+
+        def detect_minor_version(major_ver, filename, label, builder=""):
+            for text in (filename, label):
+                if not text:
+                    continue
+                # 3-part semantic versions for OpenWRT (e.g., 25.12.5)
+                if builder == "openwrt":
+                    m3 = re.search(rf"(?<![0-9])({re.escape(major_ver)}\.\d+\.\d+)(?![0-9])", text)
+                    if m3:
+                        return m3.group(1)
+                # ESXi update versions (e.g., 8.0U3, 9.0U1)
+                mu = re.search(rf"(?<![0-9])({re.escape(major_ver)}\.\d+U\d+)(?![0-9A-Za-z])", text, re.IGNORECASE)
+                if mu:
+                    return mu.group(1).upper()
+                # Standard major.minor (e.g., 10.3, 15.6, 26.04)
                 m = re.search(rf"(?<![0-9])({re.escape(major_ver)}[._-](\d+))(?![0-9])", text)
                 if m:
                     return f"{major_ver}.{m.group(2)}"
             return major_ver
 
-        def compute_output_name(entry, display_ver):
-            if entry["edition"]:
-                return f"{entry['product']} {entry['family']} {display_ver} {entry['edition']} {entry['architecture']} - unattended.iso"
-            if entry["output_prefix"]:
-                return f"{entry['output_prefix']} {display_ver} {entry['architecture']} - unattended.iso"
-            return f"{entry['product']} {entry['family']} {display_ver} {entry['architecture']} - unattended.iso"
+        def infer_virtio_os_dir(family, version):
+            v = str(version).strip().lower()
+            is_srv = "server" in family.lower()
+            if is_srv:
+                for k, d in (("2025", "2k25"), ("2022", "2k22"), ("2019", "2k19"), ("2016", "2k16")):
+                    if v.startswith(k):
+                        return d
+                return "2k25"
+            if v.startswith("11"):
+                return "w11"
+            if v.startswith("10"):
+                return "w10"
+            return "w11"
 
-        def find_existing_unattended(entry, unattended_files, expected_output):
+        def parse_wim_xml_from_file(wim_path):
+            with open(wim_path, "rb") as fh:
+                hdr = fh.read(208)
+                if len(hdr) < 96 or hdr[:8] != b"MSWIM\x00\x00\x00":
+                    return []
+                size_flags, offset, _orig = struct.unpack_from("<QQQ", hdr, 72)
+                xml_size = size_flags & ((1 << 56) - 1)
+                if xml_size == 0 or xml_size > 10 * 1024 * 1024:
+                    return []
+                fh.seek(offset)
+                raw_xml = fh.read(xml_size)
+            xml_text = raw_xml.decode("utf-16-le", errors="ignore").lstrip("\ufeff").strip("\x00 \r\n\t")
+            root = ET.fromstring(xml_text)
+            images = []
+            for img in root.findall(".//IMAGE"):
+                idx_str = img.attrib.get("INDEX") or ""
+                if not idx_str.isdigit():
+                    continue
+                name = (img.findtext("NAME") or "").strip()
+                disp = (img.findtext("DISPLAYNAME") or name).strip()
+                images.append({"index": int(idx_str), "name": name, "display": disp})
+            return images
+
+        def inspect_windows_wim_editions(iso_path, family, version, flt_edition):
+            is_srv = "server" in family.lower()
+            discovered = []
+            if os.geteuid() == 0:
+                mnt = tempfile.mkdtemp(prefix="homelab-wim-probe-")
+                mounted = False
+                try:
+                    subprocess.check_call(
+                        ["mount", "-o", "loop,ro", iso_path, mnt],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                    mounted = True
+                    # Locate sources/install.wim or sources/install.esd case-insensitively
+                    entries = {e.lower(): e for e in os.listdir(mnt)}
+                    src_dir = os.path.join(mnt, entries["sources"]) if "sources" in entries else ""
+                    if src_dir and os.path.isdir(src_dir):
+                        s_entries = {e.lower(): e for e in os.listdir(src_dir)}
+                        for target in ("install.wim", "install.esd"):
+                            if target in s_entries:
+                                discovered = parse_wim_xml_from_file(os.path.join(src_dir, s_entries[target]))
+                                break
+                except Exception:
+                    discovered = []
+                finally:
+                    if mounted:
+                        subprocess.call(["umount", mnt], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    shutil.rmtree(mnt, ignore_errors=True)
+
+            # Fallback sensible edition map if running unprivileged (e.g. non-root dry-run) or WIM XML unavailable
+            if not discovered:
+                if is_srv:
+                    discovered = [
+                        {"index": 2, "name": f"Windows Server {version} SERVERSTANDARD", "display": f"Windows Server {version} Standard (Desktop Experience)"},
+                        {"index": 4, "name": f"Windows Server {version} SERVERDATACENTER", "display": f"Windows Server {version} Datacenter (Desktop Experience)"},
+                    ]
+                else:
+                    discovered = [
+                        {"index": 6, "name": f"Windows {version} Pro", "display": f"Windows {version} Pro"},
+                    ]
+
+            normalized = []
+            for img in discovered:
+                nm = img["name"]
+                nm_u = nm.upper()
+                disp = img["display"]
+                disp_u = disp.upper()
+                if is_srv:
+                    if (
+                        "SERVERSTANDARDCORE" in nm_u
+                        or ("STANDARD" in (nm_u + " " + disp_u) and "DESKTOP EXPERIENCE" not in disp_u and not ("SERVERSTANDARD" in nm_u and "CORE" not in nm_u))
+                    ):
+                        ed_label = "StandardCore"
+                        is_default = False
+                    elif (
+                        "SERVERDATACENTERCORE" in nm_u
+                        or ("DATACENTER" in (nm_u + " " + disp_u) and "DESKTOP EXPERIENCE" not in disp_u and not ("SERVERDATACENTER" in nm_u and "CORE" not in nm_u))
+                    ):
+                        ed_label = "DatacenterCore"
+                        is_default = False
+                    elif "SERVERSTANDARD" in nm_u or ("STANDARD" in disp_u and "DESKTOP EXPERIENCE" in disp_u):
+                        ed_label = "Standard"
+                        is_default = True
+                    elif "SERVERDATACENTER" in nm_u or ("DATACENTER" in disp_u and "DESKTOP EXPERIENCE" in disp_u):
+                        ed_label = "Datacenter"
+                        is_default = True
+                    else:
+                        ed_label = re.sub(r"^Windows\s+Server\s+\S+\s+", "", nm, flags=re.I).strip() or f"Index{img['index']}"
+                        is_default = False
+                else:
+                    ed_label = re.sub(r"^Windows\s+\S+\s+", "", nm, flags=re.I).strip() or f"Index{img['index']}"
+                    is_default = (ed_label.lower() == "pro")
+                normalized.append({
+                    "edition": ed_label,
+                    "wim_image_name": nm,
+                    "wim_index": img["index"],
+                    "is_default": is_default,
+                })
+
+            if flt_edition == "*":
+                chosen = [e for e in normalized if e["is_default"]]
+                if not chosen and normalized:
+                    chosen = [normalized[0]]
+                return chosen
+
+            return [e for e in normalized if match_val(flt_edition, [e["edition"], e["wim_image_name"]])]
+
+        def detect_builder(fpath, filename, mfg, prod, fam, ver, label):
+            fn_low = filename.lower()
+            ctx_low = f"{mfg} {prod} {fam} {filename} {label}".lower()
+
+            if fn_low.endswith(".img") or fn_low.endswith(".img.gz"):
+                if "openwrt" in ctx_low:
+                    return "openwrt", "auto_openwrt_img"
+                return "", "unsupported_disk_image"
+
+            paths = read_iso_paths(fpath)
+            # 1. Windows (ISO9660 with /sources/install.{wim,esd} OR Microsoft UDF-only bridge containing only /README.TXT)
+            has_wim = any(p in ("/sources/install.wim", "/sources/install.esd") for p in paths)
+            is_udf_win_bridge = (
+                bool(paths)
+                and paths.issubset({"/", "/readme.txt"})
+                and (
+                    "windows" in prod.lower()
+                    or "microsoft" in mfg.lower()
+                    or bool(re.match(r"^(SSS_|SERVER_EVAL|CCCOMA_|ESD-ISO|IR\d_|CENA_|WIN)", label, re.IGNORECASE))
+                )
+            )
+            if has_wim or is_udf_win_bridge:
+                return "windows", "auto_windows_udf" if is_udf_win_bridge else "auto_windows_wim"
+
+            # 2. VMware ESXi 8 / 9
+            if ("/boot.cfg" in paths or "/efi/boot/boot.cfg" in paths) and (
+                "/b.b00" in paths or "/vmx.v00" in paths or "/weaselin.v00" in paths or "esxi" in ctx_low
+            ):
+                return "esxi", "auto_esxi_bootcfg"
+
+            # 3. Ubuntu Subiquity Autoinstall
+            if "/casper" in paths and ("/boot/grub" in paths or "/boot/grub/grub.cfg" in paths):
+                return "autoinstall", "auto_ubuntu_casper"
+
+            # 4. openSUSE (Agama for Leap 16+ / Tumbleweed / Agama ISOs; AutoYaST for Leap 15.x / classic YaST)
+            if "suse" in ctx_low or "/control.xml" in paths:
+                m_maj = re.match(r"^(\d+)", str(ver).strip())
+                maj_num = int(m_maj.group(1)) if m_maj else 0
+                if (
+                    "agama" in ctx_low
+                    or any("agama" in p for p in paths)
+                    or "tumbleweed" in fam.lower()
+                    or ("leap" in fam.lower() and maj_num >= 16)
+                ):
+                    return "agama", "auto_opensuse_agama"
+                return "autoyast", "auto_opensuse_autoyast"
+
+            # 5. RedHat / Alma / Rocky / Fedora / CentOS / Oracle Anaconda Kickstart
+            if (
+                "/.treeinfo" in paths
+                or "/images/install.img" in paths
+                or "/images/pxeboot" in paths
+                or "/isolinux" in paths
+                or "/isolinux/isolinux.cfg" in paths
+            ):
+                return "kickstart", "auto_anaconda_kickstart"
+
+            return "", "unrecognized_os_iso"
+
+        def compute_output_name(mfg, prod, fam, display_ver, arch, builder, edition=""):
+            ext = ".img" if builder == "openwrt" else ".iso"
+            if edition:
+                return f"{prod} {fam} {display_ver} {edition} {arch} - unattended{ext}"
+            if mfg.lower() == "red hat" and prod.lower() == "enterprise linux":
+                return f"Red Hat Enterprise Linux {display_ver} {arch} - unattended{ext}"
+            if fam.lower() == "esxi" and ("vmware" in (mfg + prod).lower() or "vsphere" in prod.lower()):
+                return f"VMware ESXi {display_ver} {arch} - unattended{ext}"
+            return f"{prod} {fam} {display_ver} {arch} - unattended{ext}"
+
+        def find_existing_unattended(unattended_files, expected_output, edition="", display_ver=""):
+            exp_low = expected_output.lower()
             for u in unattended_files:
-                u_low = u["filename"].lower()
-                if u_low == expected_output.lower():
+                if u["filename"].lower() == exp_low:
                     return u["filename"]
-            # Also match an existing unattended ISO in the same folder belonging to this edition/release
             for u in unattended_files:
                 u_low = u["filename"].lower()
-                if entry["edition"]:
-                    if entry["edition"].lower() in u_low:
+                if edition:
+                    if edition.lower() in u_low:
                         return u["filename"]
-                elif entry["release"]:
-                    if entry["release"].lower() in u_low:
+                elif display_ver and "." in display_ver:
+                    if display_ver.lower() in u_low:
                         return u["filename"]
                 else:
                     return u["filename"]
@@ -330,118 +400,178 @@
 
         plan = []
         skipped = []
-        scanned_folders = set()
+        scanned_folders = 0
 
-        for e in filtered:
-            folder = e["folder"]
-            scanned_folders.add(folder)
-            finfo = scan_folder(folder)
-            sources = finfo["sources"]
-            unattended_files = finfo["unattended"]
-
-            # Match source ISO inside this entry's folder
-            label_rx = e["label_regex"]
-            globs = e["source_globs"]
-            if isinstance(globs, str):
-                globs = [globs]
-
-            matches = []
-            match_method = ""
-            if label_rx and sources:
-                rx = re.compile(label_rx, re.IGNORECASE)
-                matches = [s for s in sources if s["label"] and rx.search(s["label"])]
-                if matches:
-                    match_method = "metadata_label"
-
-            if not matches and globs and sources:
-                seen = set()
-                for s in sources:
-                    fn_low = s["filename"].lower()
-                    for g in globs:
-                        if fnmatch.fnmatch(fn_low, g.lower()):
-                            if s["path"] not in seen:
-                                matches.append(s)
-                                seen.add(s["path"])
-                            break
-                if matches:
-                    match_method = "source_glob"
-
-            # Fallback: if there is a source ISO in the folder and this entry is not a multi-release folder, use newest
-            if not matches and sources and not e["release"]:
-                matches = list(sources)
-                match_method = "folder_iso"
-
-            chosen = None
-            if matches:
-                matches.sort(key=lambda s: s["mtime"], reverse=True)
-                chosen = matches[0]
-
-            display_ver = e["release"] if e["release"] else detect_minor_version(e["version"], chosen)
-            out_name = compute_output_name(e, display_ver)
-            out_path = os.path.join(folder, out_name)
-            meta_path = os.path.join(folder, f".{out_name}.meta.json")
-            catalog_id = "/".join(
-                p for p in [e["manufacturer"], e["product"], e["family"], display_ver, e["edition"], e["architecture"]] if p
-            )
-
-            existing_unattended = find_existing_unattended(e, unattended_files, out_name)
-            if existing_unattended and not force_rebuild:
-                skipped.append({
-                    "catalog_id": catalog_id,
-                    "output": existing_unattended,
-                    "folder": folder,
-                    "reason": "unattended_iso_already_exists",
-                })
-                continue
-
-            needs_download = False
-            download_dest = ""
-            if not chosen:
-                if e["url"] and auto_dl:
-                    needs_download = True
-                    download_dest = os.path.join(folder, os.path.basename(e["url"]))
-                    match_method = "public_url"
-                else:
-                    skipped.append({
-                        "catalog_id": catalog_id,
-                        "output": out_name,
-                        "folder": folder,
-                        "reason": "no_source_iso_in_folder",
-                    })
+        if os.path.isdir(base_dir):
+            for root_dir, dirs, files in os.walk(base_dir):
+                dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+                rel = os.path.relpath(root_dir, base_dir)
+                if rel == ".":
+                    continue
+                parts = rel.split(os.sep)
+                if len(parts) != 5:
                     continue
 
-            plan.append({
-                "catalog_id": catalog_id,
-                "manufacturer": e["manufacturer"],
-                "product": e["product"],
-                "family": e["family"],
-                "version": display_ver,
-                "architecture": e["architecture"],
-                "edition": e["edition"],
-                "folder": folder,
-                "output": out_name,
-                "output_path": out_path,
-                "meta_path": meta_path,
-                "builder": e["builder"],
-                "wim_image_name": e["wim_image_name"],
-                "wim_index": e["wim_index"],
-                "virtio_os_dir": e["virtio_os_dir"],
-                "match_method": match_method,
-                "source_path": chosen["path"] if chosen else download_dest,
-                "source_label": chosen["label"] if chosen else "",
-                "source_mtime": chosen["mtime"] if chosen else 0,
-                "source_size": chosen["size"] if chosen else 0,
-                "needs_download": needs_download,
-                "download_url": e["url"],
-            })
+                mfg, prod, fam, ver, arch = parts
+
+                # Folder-level filter check (fast pre-filter before inspecting ISOs)
+                if not (
+                    match_val(f_mfg, [mfg])
+                    and match_val(f_prod, [prod, f"{mfg} {prod}"])
+                    and match_val(f_fam, [fam])
+                    and folder_ver_could_match(f_ver, ver)
+                    and match_val(f_arch, arch_aliases(arch))
+                ):
+                    continue
+
+                sources = []
+                unattended_files = []
+                for fname in sorted(files):
+                    fn_low = fname.lower()
+                    if fn_low.endswith(".img.gz"):
+                        stem_low = fn_low[:-7].strip()
+                    elif fn_low.endswith(".iso") or fn_low.endswith(".img"):
+                        stem_low = fn_low[:-4].strip()
+                    else:
+                        continue
+                    if fn_low.startswith("virtio") and fn_low.endswith(".iso"):
+                        continue
+                    fpath = os.path.join(root_dir, fname)
+                    if not os.path.isfile(fpath):
+                        continue
+                    if stem_low.endswith("unattended"):
+                        unattended_files.append({"path": fpath, "filename": fname})
+                    else:
+                        st = os.stat(fpath)
+                        sources.append({
+                            "path": fpath,
+                            "filename": fname,
+                            "mtime": st.st_mtime,
+                            "size": st.st_size,
+                        })
+
+                if not sources and not unattended_files:
+                    continue
+
+                scanned_folders += 1
+
+                if not sources:
+                    # Only already-baked unattended image(s) remain in this folder
+                    for u in unattended_files:
+                        if f_ed != "*" and f_ed.lower() not in u["filename"].lower():
+                            continue
+                        if f_ver != "*" and not match_val(f_ver, [ver]) and f_ver.lower() not in u["filename"].lower():
+                            continue
+                        skipped.append({
+                            "catalog_id": f"{mfg}/{prod}/{fam}/{ver}/{arch}",
+                            "output": u["filename"],
+                            "folder": root_dir,
+                            "reason": "no_source_iso_in_folder" if force_rebuild else "unattended_iso_already_exists",
+                        })
+                    continue
+
+                for src in sources:
+                    label = read_iso_label(src["path"]) if src["filename"].lower().endswith(".iso") else ""
+                    builder, match_method = detect_builder(src["path"], src["filename"], mfg, prod, fam, ver, label)
+                    if not builder:
+                        skipped.append({
+                            "catalog_id": f"{mfg}/{prod}/{fam}/{ver}/{arch}",
+                            "output": src["filename"],
+                            "folder": root_dir,
+                            "reason": match_method,
+                        })
+                        continue
+
+                    display_ver = detect_minor_version(ver, src["filename"], label, builder)
+                    ver_cands = [ver, display_ver]
+                    if "." in display_ver:
+                        ver_cands.append(".".join(display_ver.split(".")[:2]))
+                    if not match_val(f_ver, ver_cands):
+                        continue
+
+                    if builder == "windows":
+                        virtio_os_dir = infer_virtio_os_dir(fam, ver)
+                        editions = inspect_windows_wim_editions(src["path"], fam, display_ver, f_ed)
+                        for ed in editions:
+                            out_name = compute_output_name(mfg, prod, fam, display_ver, arch, builder, edition=ed["edition"])
+                            out_path = os.path.join(root_dir, out_name)
+                            meta_path = os.path.join(root_dir, f".{out_name}.meta.json")
+                            cat_id = f"{mfg}/{prod}/{fam}/{display_ver}/{ed['edition']}/{arch}"
+                            existing = find_existing_unattended(unattended_files, out_name, edition=ed["edition"], display_ver=display_ver)
+                            if existing and not force_rebuild:
+                                skipped.append({
+                                    "catalog_id": cat_id,
+                                    "output": existing,
+                                    "folder": root_dir,
+                                    "reason": "unattended_iso_already_exists",
+                                })
+                                continue
+                            plan.append({
+                                "catalog_id": cat_id,
+                                "manufacturer": mfg,
+                                "product": prod,
+                                "family": fam,
+                                "version": display_ver,
+                                "architecture": arch,
+                                "edition": ed["edition"],
+                                "folder": root_dir,
+                                "output": out_name,
+                                "output_path": out_path,
+                                "meta_path": meta_path,
+                                "builder": builder,
+                                "wim_image_name": ed["wim_image_name"],
+                                "wim_index": ed["wim_index"],
+                                "virtio_os_dir": virtio_os_dir,
+                                "match_method": match_method,
+                                "source_path": src["path"],
+                                "source_label": label,
+                                "source_mtime": src["mtime"],
+                                "source_size": src["size"],
+                            })
+                    else:
+                        if f_ed != "*":
+                            continue
+                        out_name = compute_output_name(mfg, prod, fam, display_ver, arch, builder)
+                        out_path = os.path.join(root_dir, out_name)
+                        meta_path = os.path.join(root_dir, f".{out_name}.meta.json")
+                        cat_id = f"{mfg}/{prod}/{fam}/{display_ver}/{arch}"
+                        existing = find_existing_unattended(unattended_files, out_name, display_ver=display_ver)
+                        if existing and not force_rebuild:
+                            skipped.append({
+                                "catalog_id": cat_id,
+                                "output": existing,
+                                "folder": root_dir,
+                                "reason": "unattended_iso_already_exists",
+                            })
+                            continue
+                        plan.append({
+                            "catalog_id": cat_id,
+                            "manufacturer": mfg,
+                            "product": prod,
+                            "family": fam,
+                            "version": display_ver,
+                            "architecture": arch,
+                            "edition": "",
+                            "folder": root_dir,
+                            "output": out_name,
+                            "output_path": out_path,
+                            "meta_path": meta_path,
+                            "builder": builder,
+                            "wim_image_name": "",
+                            "wim_index": 2,
+                            "virtio_os_dir": "",
+                            "match_method": match_method,
+                            "source_path": src["path"],
+                            "source_label": label,
+                            "source_mtime": src["mtime"],
+                            "source_size": src["size"],
+                        })
 
         print(json.dumps({
-            "matched_catalog_count": len(filtered),
-            "scanned_folder_count": len(scanned_folders),
+            "scanned_folder_count": scanned_folders,
             "plan": plan,
             "skipped": skipped,
         }))
-      - "{{ iso_images.catalog | to_json }}"
       - "{{ unattended_iso_base_dir }}"
       - >-
         {{
@@ -454,21 +584,19 @@
             'edition': edition | default('*')
           } | to_json
         }}
-      - "{{ unattended_iso_auto_download | string }}"
       - "{{ force | bool | string }}"
   register: _unattended_iso_discovery_cmd
   changed_when: false
   check_mode: false
 
-- name: Parse ISO discovery plan
+- name: Parse ISO auto-discovery plan
   ansible.builtin.set_fact:
     _unattended_iso_discovery: "{{ _unattended_iso_discovery_cmd.stdout | from_json }}"
 
-- name: Display ISO discovery summary
+- name: Display ISO auto-discovery summary
   ansible.builtin.debug:
     msg: >-
-      Matched {{ _unattended_iso_discovery.matched_catalog_count }} catalog entry/entries across
-      {{ _unattended_iso_discovery.scanned_folder_count }} folder(s) under '{{ unattended_iso_base_dir }}'
+      Scanned {{ _unattended_iso_discovery.scanned_folder_count }} folder(s) under '{{ unattended_iso_base_dir }}'
       (force={{ force | bool }}).
       Queued to build: {{ _unattended_iso_discovery.plan | map(attribute='output') | list }}.
       Skipped: {{ _unattended_iso_discovery.skipped | map(attribute='output') | list }}.
@@ -480,15 +608,18 @@
         ('windows' not in (_unattended_iso_discovery.plan | map(attribute='builder') | list))
         or ((unattended_iso_windows_admin_password | length) >= 8)
       - >-
-        (('kickstart' not in (_unattended_iso_discovery.plan | map(attribute='builder') | list))
-         and ('autoinstall' not in (_unattended_iso_discovery.plan | map(attribute='builder') | list)))
+        (
+          (_unattended_iso_discovery.plan | map(attribute='builder') | list)
+          | intersect(['kickstart', 'autoinstall', 'autoyast', 'agama', 'esxi', 'openwrt'])
+          | length == 0
+        )
         or ((unattended_iso_linux_password | length) >= 8)
     fail_msg: >-
-      Missing VM admin password(s) in vault/vault.yml for matched OS builders.
+      Missing VM admin password(s) for matched OS builders.
       Set 'vault_vm_windows_admin_password' (for Windows ISOs) and/or 'vault_vm_linux_password'
-      (for RHEL/Alma/Rocky/Fedora/Ubuntu ISOs) >= 8 chars in vault/vault.yml.
+      (for Linux/openSUSE/ESXi/OpenWRT images) >= 8 chars in vault/vault.yml or AWX Extra Vars.
 
-- name: Ensure VirtIO cache directory exists when Windows ISOs are planned
+- name: Ensure Windows VirtIO directory exists when Windows ISOs are planned
   ansible.builtin.file:
     path: "{{ unattended_iso_virtio_cache_file | dirname }}"
     state: directory
@@ -500,7 +631,34 @@
     - "'windows' in (_unattended_iso_discovery.plan | map(attribute='builder') | list)"
     - not ansible_check_mode
 
-- name: Download and cache virtio-win.iso when Windows ISOs are planned
+- name: Check whether virtio-win.iso (or virtio.iso) already exists inside the Windows folder
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  loop:
+    - "{{ unattended_iso_virtio_cache_file }}"
+    - "{{ unattended_iso_virtio_cache_file | dirname }}/virtio.iso"
+  register: _unattended_iso_virtio_stats
+  when:
+    - unattended_iso_include_virtio | bool
+    - "'windows' in (_unattended_iso_discovery.plan | map(attribute='builder') | list)"
+
+- name: Resolve active VirtIO ISO path inside Windows folder
+  ansible.builtin.set_fact:
+    _unattended_iso_virtio_active_file: >-
+      {{
+        unattended_iso_virtio_cache_file
+        if ((_unattended_iso_virtio_stats.results | default([]))[0].stat.exists | default(false))
+        else (
+          (unattended_iso_virtio_cache_file | dirname) ~ '/virtio.iso'
+          if ((_unattended_iso_virtio_stats.results | default([]))[1].stat.exists | default(false))
+          else unattended_iso_virtio_cache_file
+        )
+      }}
+  when:
+    - unattended_iso_include_virtio | bool
+    - "'windows' in (_unattended_iso_discovery.plan | map(attribute='builder') | list)"
+
+- name: Download and cache virtio-win.iso inside Windows folder when not present
   ansible.builtin.get_url:
     url: "{{ unattended_iso_virtio_url }}"
     dest: "{{ unattended_iso_virtio_cache_file }}"
@@ -510,9 +668,11 @@
   when:
     - unattended_iso_include_virtio | bool
     - "'windows' in (_unattended_iso_discovery.plan | map(attribute='builder') | list)"
+    - not ((_unattended_iso_virtio_stats.results | default([]))[0].stat.exists | default(false))
+    - not ((_unattended_iso_virtio_stats.results | default([]))[1].stat.exists | default(false))
     - not ansible_check_mode
 
-- name: Process matched OS ISOs in series
+- name: Process matched OS images in series
   ansible.builtin.include_tasks: bake_one.yml
   loop: "{{ _unattended_iso_discovery.plan }}"
   loop_control:

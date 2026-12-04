@@ -1,0 +1,58 @@
+# Managed by Ansible (UnattendedISOImage role) - VMware ESXi Unattended Kickstart ({{ _iso_item.output }})
+vmaccepteula
+rootpw --iscrypted {{ _unattended_iso_linux_pw_hash }}
+install --firstdisk=local --overwritevmfs
+network --bootproto=dhcp --device=vmnic0
+reboot
+
+%firstboot --interpreter=busybox
+# Enable SSH and ESXi Shell
+vim-cmd hostsvc/enable_ssh
+vim-cmd hostsvc/start_ssh
+vim-cmd hostsvc/enable_esx_shell
+vim-cmd hostsvc/start_esx_shell
+esxcli system settings advanced set -o /UserVars/SuppressShellWarning -i 1
+
+{% if _unattended_iso_ssh_pubkey | length > 0 %}
+# Inject controller SSH public key for root
+mkdir -p /etc/ssh/keys-root
+cat <<'EOF' > /etc/ssh/keys-root/authorized_keys
+{{ _unattended_iso_ssh_pubkey | trim }}
+EOF
+chmod 0600 /etc/ssh/keys-root/authorized_keys
+{% endif %}
+
+# Apply static management network & hostname if HomeLab HOMELABCFG seed ISO is attached
+python3 - <<'PYEOF'
+import glob, json, os, subprocess
+
+cfg_path = ""
+for cand in glob.glob("/vmfs/volumes/*/homelab-netcfg.json") + glob.glob("/vmfs/volumes/*/HOMELAB-NETCFG.JSON"):
+    if os.path.isfile(cand):
+        cfg_path = cand
+        break
+
+if cfg_path:
+    with open(cfg_path, "r", encoding="utf-8") as fh:
+        cfg = json.load(fh)
+    hostname = cfg.get("hostname") or ""
+    domain = cfg.get("domain") or ""
+    if hostname:
+        fqdn = f"{hostname}.{domain}" if (domain and "." not in hostname) else hostname
+        subprocess.call(["esxcli", "system", "hostname", "set", "--fqdn", fqdn])
+    nics = cfg.get("nics") or []
+    if nics and nics[0].get("mode") == "static" and nics[0].get("ip"):
+        n0 = nics[0]
+        subprocess.call([
+            "esxcli", "network", "ip", "interface", "ipv4", "set",
+            "-i", "vmk0", "-t", "static",
+            "-I", n0["ip"], "-N", n0.get("netmask", "255.255.255.0"),
+        ])
+        if n0.get("gateway"):
+            subprocess.call(["esxcli", "network", "ip", "route", "ipv4", "add", "-n", "default", "-g", n0["gateway"]])
+        for dns in (n0.get("dns") or []):
+            if dns:
+                subprocess.call(["esxcli", "network", "ip", "dns", "server", "add", "-s", dns])
+        if domain:
+            subprocess.call(["esxcli", "network", "ip", "dns", "search", "add", "-d", domain])
+PYEOF
