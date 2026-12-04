@@ -23,11 +23,14 @@ HomeLab/
 ├── inventory.yml              # Single source of truth for networks, ISOs, hosts, VMs, and K8s deploys
 ├── AGENTS.md                  # Repository architecture rules and environment notes
 ├── README.md                  # Repository documentation
+├── collections/
+│   └── requirements.yml       # Galaxy collections for Windows Server roles (auto-installed by AWX Project Sync)
 ├── playbooks/
-│   ├── DellPrecision7550.yml  # Full workstation, KVM, Docker, PostgreSQL, K8s & app stack setup
-│   ├── DomainController.yml   # Windows Server 2025 AD DS, DNS, and DHCP provisioning
+│   ├── DellPrecision7550.yml  # Full workstation, KVM, Docker, PostgreSQL, K8s & app stack setup (tagged per role)
+│   ├── DomainController.yml   # Windows Server 2025 AD DS, DNS, and DHCP provisioning (tagged per role)
 │   ├── BuildISOs.yml          # Unattended Windows, RHEL/Fedora, and Ubuntu ISO builder
-│   └── CreateVMs.yml          # KVM/libvirt virtual machine provisioning from VirtualMachines group
+│   ├── CreateVMs.yml          # KVM/libvirt virtual machine provisioning from VirtualMachines group
+│   └── RunRole.yml            # Generic AWX/CLI runner for arbitrary target_hosts + target_roles
 ├── vault/
 │   ├── vault.yml              # Encrypted single Ansible Vault file (secrets)
 │   └── vaultExample.yml       # Unencrypted template documenting every required/optional vault key
@@ -58,6 +61,9 @@ ansible-playbook playbooks/CreateVMs.yml -K
 
 # Configure Windows Server 2025 Domain Controller (AD DS, DNS, DHCP)
 ansible-playbook playbooks/DomainController.yml --ask-vault-pass
+
+# Run specific role(s) on any host or group (e.g., Ubuntu 26.04 servers, PostgreSQL, or AWX Survey)
+ansible-playbook playbooks/RunRole.yml -K --ask-vault-pass -e "target_hosts=UbuntuServers" -e "target_roles=EssentialTools,PostgreSQL"
 ```
 
 ---
@@ -71,7 +77,7 @@ ansible-playbook playbooks/DomainController.yml --ask-vault-pass
 | Key | Purpose |
 | --- | --- |
 | `domain` | Internal DNS and Active Directory domain name (e.g., `quintellarosa.home`). |
-| `target_user` | Dynamically resolves the executing non-root user (`SUDO_USER` or `USER`) for home paths and group memberships. |
+| `target_user` | Resolves the Linux target user: pass `target_user` in AWX Inventory/Extra Vars (falls back to `ansible_user` from AWX Machine Credential, then local `SUDO_USER` / `USER` on CLI). |
 | `networks` | Multi-network catalog (`lab01`, `lab02`, etc.) defining subnets, gateways, DNS servers, and DHCP/LoadBalancer IP ranges. |
 | `iso_images` | Hierarchical ISO catalog (`base_dir` and `catalog:` organized as `Manufacturer → Product → Family → Version → Architecture`, with `virtio_win_url` & `virtio_win_path` under `catalog.Microsoft.Windows`) scanned in-place by `UnattendedISOImage` and `VM`. |
 
@@ -81,7 +87,8 @@ ansible-playbook playbooks/DomainController.yml --ask-vault-pass
 | --- | --- |
 | `PhysicalMachines` | Bare-metal machines (`virtual: false`), their OS metadata, and host bridge NIC MAC addresses (`nics:`). |
 | `VirtualMachines` | KVM virtual machines (`virtual: true`) with hardware specs, storage/PCI passthrough, NICs, and installation ISO metadata. |
-| `UbuntuDesktops` / `FedoraWorkstations` | Workstation connection and privilege escalation settings (e.g., `ansible_connection: local`, `sudo.ws` selection on Ubuntu 26.04). |
+| `UbuntuDesktops` / `FedoraWorkstations` | Workstation connection and privilege escalation settings (CLI uses `local`; AWX auto-switches to `ssh` via `awx_job_id`; selects `sudo.ws` from target `os` metadata on Ubuntu 26+). |
+| `UbuntuServers` | Ubuntu 26.04+ Linux servers managed over SSH (`EssentialTools` and the Ubuntu Autoinstall ISO switch `/usr/bin/sudo` to classic `sudo.ws` so passworded `become` works in both CLI and AWX). |
 | `LibvirtHypervisors` | Hosts running KVM/libvirt and the list of virtual networks they own (`create_networks: ["lab01"]`). |
 | `WindowsDomainServices` | Windows Server Domain Controller connection settings (`ansible_connection: ssh`, `ansible_shell_type: powershell`, `ansible_host` derived from `networks[nics.nic01.source].dns.primary`). |
 | `PostgreSQL` | Hosts running PostgreSQL (local workstation or dedicated DB VM). |
@@ -415,3 +422,26 @@ Windows Server 2025 Domain Controller roles (uses `ansible.windows`, `community.
 | `ActiveDirectoryDomainServices` | Installs AD DS and promotes the server into an Active Directory forest/domain matching `all.vars.domain`. |
 | `DNS` | Configures authoritative forward and reverse DNS zones, upstream forwarders (`networks.<net>.dns.secondary`), and the wildcard ingress A record (`*.<domain>` → `load_balancers.start`). |
 | `DHCP` | Installs and authorizes the Windows DHCP Server role and configures the IPv4 scope, lease pool (`dhcp.pool`), default gateway, DNS server, and domain suffix from `networks`. |
+
+---
+
+## Using This Repository with AWX
+
+This repository works out of the box from **both your local CLI and AWX** without duplicating inventory or playbooks:
+
+1. **Project**: Point an AWX Project to this Git repository. AWX automatically reads `ansible.cfg` (`roles_path`) and installs the Windows Galaxy collections listed in [`collections/requirements.yml`](collections/requirements.yml) during Project Sync.
+2. **Inventory Source**: Create an AWX Inventory with a **Sourced from a Project** source pointing to [`inventory.yml`](inventory.yml).
+   - Set `target_user: <your_username>` in AWX **Inventory Variables** (with *Overwrite variables* unchecked on the source) or in Job Template **Extra Vars** (always wins). If omitted, `target_user` falls back to `ansible_user` from the attached Machine Credential.
+   - Because `inventory.yml` checks `awx_job_id is defined`, AWX automatically connects to `DellPrecision7550` over **SSH** (`192.168.1.1`) and drops the local `~/.ssh/id_ed25519` override on `WindowsDomainServices` so AWX **Machine Credentials** take over.
+3. **Credentials**:
+   - **Linux Machine Credential**: SSH username (`quintellarosa`), SSH private key, and Privilege Escalation (`sudo`) password.
+   - **Windows Machine Credential**: SSH username (`Administrator`) and SSH private key for `DomainController`.
+   - **Ansible Vault Credential**: Vault password to decrypt [`vault/vault.yml`](vault/vault.yml).
+4. **Job Templates & Surveys**:
+   - Run individual roles on `DellPrecision7550` or `DomainController` using **Job Tags** (`--tags`, e.g., `pgAdmin`, `KVM`, `DNS`).
+   - Use [`playbooks/RunRole.yml`](playbooks/RunRole.yml) with an AWX **Survey** (`target_hosts`, `target_roles`, `run_become`) to run any role or role list on any host/group (such as `UbuntuServers` or `PostgreSQL`).
+   - Use [`playbooks/BuildISOs.yml`](playbooks/BuildISOs.yml) with an AWX Survey for `manufacturer`, `product`, `family`, `version`, `architecture`, `edition`, and `force`, and [`playbooks/CreateVMs.yml`](playbooks/CreateVMs.yml) with a Survey for `kvm_vm_only`.
+5. **Ubuntu 26.04 Servers & Desktops**:
+   - Ubuntu 26.04 defaults `/usr/bin/sudo` to `sudo-rs`, which changes password prompts and breaks password-based Ansible/AWX `become`.
+   - `ansible.cfg` sets `become_flags = -S -n` (compatible with both `sudo-rs` and classic `sudo`), [`ubuntu-autoinstall.yaml.j2`](roles/Virtualization/UnattendedISOImage/templates/ubuntu-autoinstall.yaml.j2) configures `NOPASSWD:ALL` and switches `/usr/bin/sudo` to `/usr/bin/sudo.ws`, and [`EssentialTools`](roles/Workstation/EssentialTools/tasks/main.yml) ensures classic `sudo` (`sudo.ws`) is installed and active on every Ubuntu 26+ host.
+   - *Tip for manually installed Ubuntu 26.04 Servers (not built from our unattended ISO):* either enable `NOPASSWD:ALL` or install `sudo` (`sudo apt install sudo && sudo update-alternatives --set sudo /usr/bin/sudo.ws`) before running passworded `become` from AWX.

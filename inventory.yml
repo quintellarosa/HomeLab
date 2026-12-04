@@ -7,7 +7,9 @@ all:
     ##################################################
 
     domain: "quintellarosa.home"
-    target_user: "{{ lookup('ansible.builtin.env', 'SUDO_USER') or lookup('ansible.builtin.env', 'USER') }}"
+    # In AWX, pass target_user in Inventory Vars (with Overwrite Variables off) or Job Template Extra Vars.
+    # Falls back to ansible_user (AWX Machine Credential) and then local SUDO_USER/USER for CLI runs.
+    target_user: "{{ ansible_user | default(lookup('ansible.builtin.env', 'SUDO_USER') or lookup('ansible.builtin.env', 'USER'), true) }}"
 
 
     ##################################################
@@ -327,13 +329,20 @@ all:
     ##################################################
 
     UbuntuDesktops: # Ubuntu with Gnome
-      
+
+      vars:
+        # Ubuntu 26.04 defaults /usr/bin/sudo to sudo-rs, which breaks password-based Ansible become.
+        # Derive from the target host's os metadata (not a controller fileglob) so both local CLI and AWX work,
+        # and Fedora/non-Ubuntu hosts cleanly fall back to 'sudo'.
+        ansible_become_exe: "{{ 'sudo.ws' if ((os.name | default('') | lower) == 'ubuntu' and ((os.version | default('0') | string).split('.')[0] | int) >= 26) else 'sudo' }}"
+
       hosts:
 
         DellPrecision7550:
-          ansible_connection: local
-          # Ubuntu 26.04 defaults /usr/bin/sudo to sudo-rs; use sudo.ws when present, standard sudo on RedHat/other distros.
-          ansible_become_exe: "{{ 'sudo.ws' if (lookup('ansible.builtin.fileglob', '/usr/bin/sudo.ws') | length > 0) else 'sudo' }}"
+          # Local CLI uses 'local' (supports bare-metal catastrophe recovery before lab01/sshd exists);
+          # AWX automatically sets 'awx_job_id' and switches to SSH against the host's lab01 gateway IP.
+          ansible_host: "{{ networks.lab01.gateway }}"
+          ansible_connection: "{{ 'ssh' if (awx_job_id is defined) else 'local' }}"
 
          
     FedoraWorkstations: # Fedora with Gnome
@@ -353,7 +362,14 @@ all:
     ##################################################
     ##                    Servers                   ##
     ##################################################
-    
+
+    ## Ubuntu Servers (Ubuntu 26.04+ servers baked via UnattendedISOImage have NOPASSWD:ALL and switch /usr/bin/sudo -> sudo.ws;
+    ## EssentialTools also installs classic 'sudo' and sets update-alternatives to sudo.ws on Ubuntu 26+.)
+    UbuntuServers:
+      vars:
+        ansible_connection: ssh
+      hosts: {}
+
     ## Windows Domain Services (DHCP, DNS and Active Directory)
     WindowsDomainServices: 
       vars:
@@ -361,7 +377,8 @@ all:
         ansible_connection: ssh
         ansible_shell_type: powershell
         ansible_user: Administrator
-        ansible_ssh_private_key_file: ~/.ssh/id_ed25519
+        # Local CLI uses ~/.ssh/id_ed25519; AWX injects the SSH key via its Machine Credential.
+        ansible_ssh_private_key_file: "{{ '' if (awx_job_id is defined) else '~/.ssh/id_ed25519' }}"
       
       hosts:
         

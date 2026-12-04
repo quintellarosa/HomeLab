@@ -1,0 +1,46 @@
+---
+# Generic role runner for AWX Job Templates / Surveys and Linux/Windows servers
+#
+# Run one or more roles against any inventory host or group (e.g., UbuntuServers, PostgreSQL, DellPrecision7550):
+#   ansible-playbook playbooks/RunRole.yml -K --ask-vault-pass -e "target_hosts=UbuntuServers" -e "target_roles=EssentialTools,PostgreSQL"
+#   ansible-playbook playbooks/RunRole.yml -K --ask-vault-pass -e "target_hosts=DellPrecision7550" -e "target_roles=pgAdmin"
+#   ansible-playbook playbooks/RunRole.yml --ask-vault-pass -e "target_hosts=WindowsDomainServices" -e "target_roles=DNS" -e "run_become=false"
+#
+# In AWX:
+#   - Create a Job Template using playbooks/RunRole.yml
+#   - Attach Machine Credential + Ansible Vault Credential
+#   - Pass 'target_user' in Inventory Vars or Extra Vars
+#   - Add an AWX Survey prompting for 'target_hosts', 'target_roles' (comma-separated or multi-select), and optional 'run_become'
+- name: Run selected HomeLab role(s) on target host(s)
+  hosts: "{{ target_hosts | default('none') }}"
+  become: "{{ run_become | default(true) | bool }}"
+  gather_facts: true
+  vars_files:
+    - ../vault/vault.yml
+
+  pre_tasks:
+    - name: Normalize target_roles into an ordered list
+      ansible.builtin.set_fact:
+        _run_role_list: >-
+          {{
+            (target_roles if (target_roles is iterable and target_roles is not string) else (target_roles | default('') | string).split(','))
+            | map('trim')
+            | reject('equalto', '')
+            | list
+          }}
+
+    - name: Verify at least one role was provided in target_roles
+      ansible.builtin.assert:
+        that:
+          - (_run_role_list | length) > 0
+        fail_msg: >-
+          No roles specified. Pass 'target_hosts' and 'target_roles' via Extra Vars or an AWX Survey, e.g.:
+          -e "target_hosts=UbuntuServers" -e "target_roles=EssentialTools,PostgreSQL"
+
+  tasks:
+    - name: Execute requested role(s) in order
+      ansible.builtin.include_role:
+        name: "{{ _role_name }}"
+      loop: "{{ _run_role_list }}"
+      loop_control:
+        loop_var: _role_name
