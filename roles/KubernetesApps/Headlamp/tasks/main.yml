@@ -1,0 +1,557 @@
+---
+- name: Ensure OS family is supported by Headlamp role
+  ansible.builtin.assert:
+    that:
+      - ansible_facts['os_family'] in ['Debian', 'RedHat', 'Suse']
+    fail_msg: "Unsupported OS family '{{ ansible_facts['os_family'] }}' for Headlamp role (supported: Debian, RedHat, Suse)."
+
+# ---------------------------------------------------------------------------
+# 1. Verify running Kubernetes Master
+# ---------------------------------------------------------------------------
+- name: Check Kubernetes master files on target host
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  loop:
+    - "{{ headlamp_kubeconfig }}"
+    - "{{ headlamp_apiserver_manifest }}"
+  register: _headlamp_master_files
+
+- name: Check if Kubernetes Master is running on this host
+  ansible.builtin.command:
+    cmd: >-
+      kubectl --kubeconfig {{ headlamp_kubeconfig }}
+      get nodes -l node-role.kubernetes.io/control-plane
+      --no-headers
+  register: _headlamp_master_running_cmd
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when:
+    - _headlamp_master_files.results[0].stat.exists
+    - _headlamp_master_files.results[1].stat.exists
+
+- name: Record whether target host has a running Kubernetes Master
+  ansible.builtin.set_fact:
+    _headlamp_has_running_master: >-
+      {{
+        (_headlamp_master_files.results[0].stat.exists | default(false))
+        and (_headlamp_master_files.results[1].stat.exists | default(false))
+        and (_headlamp_master_running_cmd.rc | default(1) == 0)
+        and ((_headlamp_master_running_cmd.stdout | default('') | trim | length) > 0)
+      }}
+
+- name: Skip Headlamp role when target host does not have a running Kubernetes Master
+  ansible.builtin.debug:
+    msg: >-
+      Skipping Headlamp role: no running Kubernetes Master (control plane) was detected on this host.
+  when: not (_headlamp_has_running_master | bool)
+
+# ---------------------------------------------------------------------------
+# 2. Deploy Headlamp Kubernetes Web UI
+# ---------------------------------------------------------------------------
+- name: Deploy Headlamp Kubernetes Web UI
+  when: _headlamp_has_running_master | bool
+  block:
+    - name: Ensure Headlamp namespace exists
+      ansible.builtin.shell:
+        cmd: >-
+          kubectl --kubeconfig {{ headlamp_kubeconfig }} create namespace {{ headlamp_namespace }}
+          --dry-run=client -o yaml
+          | kubectl --kubeconfig {{ headlamp_kubeconfig }} apply -f -
+      when: not ansible_check_mode
+      register: _headlamp_ns_apply
+      changed_when: "'created' in _headlamp_ns_apply.stdout"
+
+    - name: Check if HomeLab Root CA certificate file exists for Headlamp
+      ansible.builtin.stat:
+        path: "{{ headlamp_ca_cert_file }}"
+      register: _headlamp_ca_cert_stat
+
+    - name: Create or update combined system + HomeLab Root CA bundle Secret for Headlamp
+      when:
+        - _headlamp_ca_cert_stat.stat.exists
+        - not ansible_check_mode
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - |
+            import json
+            import os
+            import subprocess
+            import sys
+
+            kubeconfig, ns, secret_name, ca_file = sys.argv[1:5]
+
+            system_candidates = [
+                "/etc/ssl/certs/ca-certificates.crt",
+                "/etc/pki/tls/certs/ca-bundle.crt",
+                "/etc/ssl/ca-bundle.pem",
+            ]
+            bundle_parts = []
+            for p in system_candidates:
+                if os.path.isfile(p):
+                    with open(p, "r", encoding="utf-8", errors="ignore") as fh:
+                        bundle_parts.append(fh.read().strip())
+                    break
+
+            with open(ca_file, "r", encoding="utf-8") as fh:
+                homelab_ca = fh.read().strip()
+            if homelab_ca and homelab_ca not in "\n".join(bundle_parts):
+                bundle_parts.append(homelab_ca)
+
+            merged = "\n".join(p for p in bundle_parts if p) + "\n"
+            secret_obj = {
+                "apiVersion": "v1",
+                "kind": "Secret",
+                "metadata": {"name": secret_name, "namespace": ns},
+                "type": "Opaque",
+                "stringData": {"ca-certificates.crt": merged},
+            }
+            out = subprocess.check_output(
+                ["kubectl", "--kubeconfig", kubeconfig, "apply", "-f", "-"],
+                input=json.dumps(secret_obj),
+                text=True,
+            ).strip()
+            print(out)
+          - "{{ headlamp_kubeconfig }}"
+          - "{{ headlamp_namespace }}"
+          - "{{ headlamp_ca_secret_name }}"
+          - "{{ headlamp_ca_cert_file }}"
+      register: _headlamp_ca_secret_apply
+      changed_when: >-
+        ('created' in (_headlamp_ca_secret_apply.stdout | default('')))
+        or ('configured' in (_headlamp_ca_secret_apply.stdout | default('')))
+
+    - name: Record whether Headlamp CA bundle Secret is available
+      ansible.builtin.set_fact:
+        _headlamp_ca_bundle_created: "{{ _headlamp_ca_cert_stat.stat.exists | default(false) | bool }}"
+
+    - name: Auto-provision Keycloak OIDC client and sync Headlamp OIDC Secret
+      when: not ansible_check_mode
+      no_log: true
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - |
+            import base64
+            import json
+            import os
+            import ssl
+            import subprocess
+            import sys
+            import urllib.error
+            import urllib.parse
+            import urllib.request
+
+            (
+                kubeconfig,
+                ns,
+                secret_name,
+                headlamp_hostname,
+                oidc_enabled_str,
+                kc_hostname,
+                kc_realm,
+                kc_admin_user,
+                kc_admin_pass,
+                oidc_client_id,
+                oidc_client_secret,
+                oidc_issuer_url,
+                oidc_scopes,
+                ca_file,
+            ) = sys.argv[1:15]
+
+            oidc_enabled = oidc_enabled_str.lower() == "true"
+            oidc_active = False
+            secret_apply_out = "unchanged"
+
+            def get_existing_secret():
+                try:
+                    raw = subprocess.check_output(
+                        ["kubectl", "--kubeconfig", kubeconfig, "-n", ns, "get", "secret", secret_name, "-o", "json"],
+                        stderr=subprocess.DEVNULL,
+                        text=True,
+                    )
+                    data = json.loads(raw).get("data") or {}
+                    return {k: base64.b64decode(v).decode() for k, v in data.items() if v}
+                except subprocess.CalledProcessError:
+                    return {}
+
+            existing_sec = get_existing_secret()
+
+            if oidc_enabled and not oidc_client_secret and kc_admin_pass:
+                ctx = ssl.create_default_context()
+                if ca_file and os.path.exists(ca_file):
+                    ctx.load_verify_locations(cafile=ca_file)
+
+                kc_api_candidates = [f"https://{kc_hostname}"]
+                try:
+                    kc_svc_ip = subprocess.check_output(
+                        ["kubectl", "--kubeconfig", kubeconfig, "-n", "keycloak", "get", "svc", "-o", "jsonpath={.items[0].spec.clusterIP}"],
+                        stderr=subprocess.DEVNULL,
+                        text=True,
+                    ).strip()
+                    if kc_svc_ip and kc_svc_ip != "None":
+                        kc_api_candidates.append(f"http://{kc_svc_ip}")
+                except Exception:
+                    pass
+
+                kc_api_url = kc_api_candidates[0]
+
+                def kc_req(method, path, data=None, token=None, form=False, base_url=None):
+                    headers = {}
+                    body = None
+                    if token:
+                        headers["Authorization"] = f"Bearer {token}"
+                    if data is not None:
+                        if form:
+                            body = urllib.parse.urlencode(data).encode()
+                            headers["Content-Type"] = "application/x-www-form-urlencoded"
+                        else:
+                            body = json.dumps(data).encode()
+                            headers["Content-Type"] = "application/json"
+                    req = urllib.request.Request(f"{base_url or kc_api_url}{path}", data=body, headers=headers, method=method)
+                    try:
+                        with urllib.request.urlopen(req, context=ctx, timeout=15) as resp:
+                            raw = resp.read().decode()
+                            return resp.status, (json.loads(raw) if raw else None)
+                    except urllib.error.HTTPError as exc:
+                        raw = exc.read().decode() if exc.fp else ""
+                        return exc.code, raw
+                    except Exception:
+                        return 0, None
+
+                st, tok = 0, None
+                for candidate in kc_api_candidates:
+                    st, tok = kc_req(
+                        "POST",
+                        "/realms/master/protocol/openid-connect/token",
+                        data={
+                            "grant_type": "password",
+                            "client_id": "admin-cli",
+                            "username": kc_admin_user,
+                            "password": kc_admin_pass,
+                        },
+                        form=True,
+                        base_url=candidate,
+                    )
+                    if st == 200 and isinstance(tok, dict) and tok.get("access_token"):
+                        kc_api_url = candidate
+                        break
+
+                if st == 200 and isinstance(tok, dict) and tok.get("access_token"):
+                    token = tok["access_token"]
+                    st_r, _ = kc_req("GET", f"/admin/realms/{kc_realm}", token=token)
+                    if st_r == 200:
+                        st_c, clients = kc_req(
+                            "GET",
+                            f"/admin/realms/{kc_realm}/clients?clientId={urllib.parse.quote(oidc_client_id)}",
+                            token=token,
+                        )
+                        existing = next((c for c in (clients or []) if c.get("clientId") == oidc_client_id), None) if st_c == 200 else None
+                        redirect_uris = [
+                            f"https://{headlamp_hostname}/oidc-callback",
+                            "http://localhost:4466/oidc-callback",
+                        ]
+                        web_origin = f"https://{headlamp_hostname}"
+                        payload = {
+                            "clientId": oidc_client_id,
+                            "name": "Headlamp Kubernetes UI",
+                            "enabled": True,
+                            "protocol": "openid-connect",
+                            "publicClient": False,
+                            "standardFlowEnabled": True,
+                            "implicitFlowEnabled": False,
+                            "directAccessGrantsEnabled": False,
+                            "serviceAccountsEnabled": False,
+                            "redirectUris": redirect_uris,
+                            "webOrigins": [web_origin],
+                            "rootUrl": web_origin,
+                            "baseUrl": web_origin,
+                        }
+                        if not existing:
+                            st_cr, _ = kc_req("POST", f"/admin/realms/{kc_realm}/clients", data=payload, token=token)
+                            if st_cr in (200, 201, 204):
+                                st_c, clients = kc_req(
+                                    "GET",
+                                    f"/admin/realms/{kc_realm}/clients?clientId={urllib.parse.quote(oidc_client_id)}",
+                                    token=token,
+                                )
+                                existing = next((c for c in (clients or []) if c.get("clientId") == oidc_client_id), None)
+                        else:
+                            cur_uris = set(existing.get("redirectUris") or [])
+                            if not set(redirect_uris).issubset(cur_uris):
+                                existing["redirectUris"] = sorted(cur_uris.union(redirect_uris))
+                                existing["webOrigins"] = sorted(set(existing.get("webOrigins") or []).union([web_origin]))
+                                kc_req("PUT", f"/admin/realms/{kc_realm}/clients/{existing['id']}", data=existing, token=token)
+
+                        if existing and existing.get("id"):
+                            st_s, sec_obj = kc_req(
+                                "GET",
+                                f"/admin/realms/{kc_realm}/clients/{existing['id']}/client-secret",
+                                token=token,
+                            )
+                            if st_s == 200 and isinstance(sec_obj, dict) and sec_obj.get("value"):
+                                oidc_client_secret = sec_obj["value"]
+
+            if oidc_enabled and not oidc_client_secret and existing_sec.get("OIDC_CLIENT_SECRET"):
+                oidc_client_secret = existing_sec["OIDC_CLIENT_SECRET"]
+
+            if oidc_enabled and oidc_client_id and oidc_client_secret and oidc_issuer_url:
+                oidc_active = True
+                desired = {
+                    "OIDC_CLIENT_ID": oidc_client_id,
+                    "OIDC_CLIENT_SECRET": oidc_client_secret,
+                    "OIDC_ISSUER_URL": oidc_issuer_url,
+                    "OIDC_SCOPES": oidc_scopes,
+                }
+                if existing_sec != desired:
+                    secret_obj = {
+                        "apiVersion": "v1",
+                        "kind": "Secret",
+                        "metadata": {"name": secret_name, "namespace": ns},
+                        "type": "Opaque",
+                        "stringData": desired,
+                    }
+                    secret_apply_out = subprocess.check_output(
+                        ["kubectl", "--kubeconfig", kubeconfig, "apply", "-f", "-"],
+                        input=json.dumps(secret_obj),
+                        text=True,
+                    ).strip()
+
+            print(json.dumps({"oidc_active": oidc_active, "apply": secret_apply_out}))
+          - "{{ headlamp_kubeconfig }}"
+          - "{{ headlamp_namespace }}"
+          - "{{ headlamp_oidc_secret_name }}"
+          - "{{ headlamp_hostname }}"
+          - "{{ headlamp_oidc_enabled | string }}"
+          - "{{ headlamp_keycloak_hostname }}"
+          - "{{ headlamp_oidc_keycloak_realm }}"
+          - "{{ headlamp_oidc_keycloak_admin_user }}"
+          - "{{ headlamp_oidc_keycloak_admin_password }}"
+          - "{{ headlamp_oidc_client_id }}"
+          - "{{ headlamp_oidc_client_secret }}"
+          - "{{ headlamp_oidc_issuer_url }}"
+          - "{{ headlamp_oidc_scopes }}"
+          - "{{ headlamp_ca_cert_file }}"
+      register: _headlamp_oidc_sync
+      changed_when: >-
+        ('created' in (_headlamp_oidc_sync.stdout | default('')))
+        or ('configured' in (_headlamp_oidc_sync.stdout | default('')))
+
+    - name: Record whether Headlamp OIDC is active
+      ansible.builtin.set_fact:
+        _headlamp_oidc_active: >-
+          {{
+            ((_headlamp_oidc_sync.stdout | default('{}') | from_json).oidc_active | default(false))
+            if (not ansible_check_mode)
+            else (headlamp_oidc_enabled | bool)
+          }}
+
+    - name: Configure kube-apiserver OIDC flags so Kubernetes accepts Keycloak ID tokens from Headlamp
+      when:
+        - _headlamp_oidc_active | bool
+        - headlamp_oidc_configure_apiserver | bool
+        - not ansible_check_mode
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - |
+            import os
+            import shutil
+            import subprocess
+            import sys
+            import yaml
+
+            (
+                manifest_path,
+                kubeconfig,
+                issuer_url,
+                client_id,
+                user_claim,
+                user_prefix,
+                groups_claim,
+                groups_prefix,
+                ca_file,
+                backup_dir,
+                kc_hostname,
+                fallback_lb_ip,
+            ) = sys.argv[1:13]
+
+            with open(manifest_path, "r", encoding="utf-8") as fh:
+                doc = yaml.safe_load(fh)
+
+            container = doc["spec"]["containers"][0]
+            cmd = list(container.get("command") or [])
+
+            desired_flags = {
+                "--oidc-issuer-url": issuer_url,
+                "--oidc-client-id": client_id,
+                "--oidc-username-claim": user_claim,
+                "--oidc-username-prefix": user_prefix,
+                "--oidc-groups-claim": groups_claim,
+                "--oidc-groups-prefix": groups_prefix,
+            }
+            if ca_file and os.path.isfile(ca_file):
+                desired_flags["--oidc-ca-file"] = ca_file
+
+            changed = False
+            for flag, val in desired_flags.items():
+                prefix = flag + "="
+                target_arg = prefix + val
+                matched_idx = next((i for i, a in enumerate(cmd) if a.startswith(prefix)), None)
+                if matched_idx is None:
+                    cmd.append(target_arg)
+                    changed = True
+                elif cmd[matched_idx] != target_arg:
+                    cmd[matched_idx] = target_arg
+                    changed = True
+
+            if ca_file and os.path.isfile(ca_file):
+                vol_name = "homelab-root-ca"
+                mounts = list(container.get("volumeMounts") or [])
+                if not any(m.get("mountPath") == ca_file for m in mounts):
+                    mounts.append({"mountPath": ca_file, "name": vol_name, "readOnly": True})
+                    container["volumeMounts"] = mounts
+                    changed = True
+                vols = list(doc["spec"].get("volumes") or [])
+                if not any(v.get("name") == vol_name for v in vols):
+                    vols.append({
+                        "name": vol_name,
+                        "hostPath": {"path": ca_file, "type": "FileOrCreate"},
+                    })
+                    doc["spec"]["volumes"] = vols
+                    changed = True
+
+            # kube-apiserver uses hostNetwork + kubelet resolv.conf (upstream ISP DNS, bypassing systemd-resolved split DNS).
+            # Add a hostAliases entry for keycloak.<domain> -> Ingress LoadBalancer IP so OIDC discovery always resolves.
+            kc_lb_ip = ""
+            for probe in (
+                ["kubectl", "--kubeconfig", kubeconfig, "-n", "keycloak", "get", "ingress", "keycloak-ingress", "-o", "jsonpath={.status.loadBalancer.ingress[0].ip}"],
+                ["kubectl", "--kubeconfig", kubeconfig, "-n", "kube-system", "get", "svc", "cilium-ingress", "-o", "jsonpath={.status.loadBalancer.ingress[0].ip}"],
+            ):
+                try:
+                    out = subprocess.check_output(probe, stderr=subprocess.DEVNULL, text=True).strip()
+                    if out:
+                        kc_lb_ip = out
+                        break
+                except Exception:
+                    pass
+            if not kc_lb_ip:
+                kc_lb_ip = fallback_lb_ip.strip()
+
+            if kc_hostname and kc_lb_ip:
+                aliases = list(doc["spec"].get("hostAliases") or [])
+                existing_alias = next((a for a in aliases if kc_hostname in (a.get("hostnames") or [])), None)
+                if existing_alias is None:
+                    aliases.append({"ip": kc_lb_ip, "hostnames": [kc_hostname]})
+                    doc["spec"]["hostAliases"] = aliases
+                    changed = True
+                elif existing_alias.get("ip") != kc_lb_ip:
+                    existing_alias["ip"] = kc_lb_ip
+                    doc["spec"]["hostAliases"] = aliases
+                    changed = True
+
+            if changed:
+                container["command"] = cmd
+                os.makedirs(backup_dir, exist_ok=True)
+                backup = os.path.join(backup_dir, "kube-apiserver.yaml.pre-oidc.bak")
+                if not os.path.exists(backup):
+                    shutil.copy2(manifest_path, backup)
+                tmp = os.path.join(backup_dir, "kube-apiserver.yaml.tmp")
+                with open(tmp, "w", encoding="utf-8") as fh:
+                    yaml.safe_dump(doc, fh, sort_keys=False)
+                os.replace(tmp, manifest_path)
+                print("CHANGED")
+            else:
+                print("UNCHANGED")
+          - "{{ headlamp_apiserver_manifest }}"
+          - "{{ headlamp_kubeconfig }}"
+          - "{{ headlamp_oidc_issuer_url }}"
+          - "{{ headlamp_oidc_client_id }}"
+          - "{{ headlamp_oidc_username_claim }}"
+          - "{{ headlamp_oidc_username_prefix }}"
+          - "{{ headlamp_oidc_groups_claim }}"
+          - "{{ headlamp_oidc_groups_prefix }}"
+          - "{{ headlamp_ca_cert_file }}"
+          - "{{ headlamp_manifest_dir }}"
+          - "{{ headlamp_keycloak_hostname }}"
+          - >-
+            {{
+              networks[bind_to_interface | default((attached_networks | default([]) | first) | default('', true), true)].dhcp.load_balancers.start
+              if (networks is defined and (bind_to_interface | default((attached_networks | default([]) | first) | default('', true), true)) in networks)
+              else ''
+            }}
+      register: _headlamp_apiserver_oidc
+      changed_when: "'CHANGED' in (_headlamp_apiserver_oidc.stdout | default(''))"
+
+    - name: Wait for kube-apiserver to become Ready after OIDC update
+      ansible.builtin.command:
+        cmd: "kubectl --kubeconfig {{ headlamp_kubeconfig }} get nodes --no-headers"
+      register: _headlamp_api_wait
+      retries: 30
+      delay: 5
+      until: _headlamp_api_wait.rc == 0
+      changed_when: false
+      when:
+        - not ansible_check_mode
+        - _headlamp_apiserver_oidc is changed
+
+    - name: Ensure Headlamp manifest directory exists
+      ansible.builtin.file:
+        path: "{{ headlamp_manifest_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Render Headlamp Kubernetes manifests
+      ansible.builtin.template:
+        src: headlamp.yaml.j2
+        dest: "{{ headlamp_manifest_dir }}/{{ headlamp_name }}.yaml"
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Apply Headlamp Kubernetes manifests
+      ansible.builtin.command:
+        cmd: >-
+          kubectl --kubeconfig {{ headlamp_kubeconfig }}
+          apply -f {{ headlamp_manifest_dir }}/{{ headlamp_name }}.yaml
+      when: not ansible_check_mode
+      register: _headlamp_manifest_apply
+      changed_when: >-
+        ('created' in _headlamp_manifest_apply.stdout)
+        or ('configured' in _headlamp_manifest_apply.stdout)
+
+    - name: Restart Headlamp deployment if OIDC or CA Secret changed
+      ansible.builtin.command:
+        cmd: >-
+          kubectl --kubeconfig {{ headlamp_kubeconfig }}
+          -n {{ headlamp_namespace }}
+          rollout restart deployment/{{ headlamp_name }}
+      when:
+        - not ansible_check_mode
+        - (_headlamp_oidc_sync is changed) or (_headlamp_ca_secret_apply is changed)
+        - "'deployment.apps/' ~ headlamp_name ~ ' created' not in (_headlamp_manifest_apply.stdout | default(''))"
+      changed_when: true
+
+    - name: Wait for Headlamp deployment to become Ready
+      ansible.builtin.command:
+        cmd: >-
+          kubectl --kubeconfig {{ headlamp_kubeconfig }}
+          -n {{ headlamp_namespace }}
+          rollout status deployment/{{ headlamp_name }} --timeout=180s
+      when: not ansible_check_mode
+      changed_when: false
+
+    - name: Report Headlamp deployment summary
+      ansible.builtin.debug:
+        msg: >-
+          Headlamp ({{ headlamp_image }}) is active in namespace '{{ headlamp_namespace }}'.
+          Web UI: https://{{ headlamp_hostname }}
+          (Keycloak OIDC SSO={{ _headlamp_oidc_active }}, fallback token:
+          kubectl -n {{ headlamp_namespace }} get secret {{ headlamp_name }}-admin-token -o jsonpath='{.data.token}' | base64 -d).
+      when: (_headlamp_manifest_apply is changed) or (_headlamp_oidc_sync is changed) or (_headlamp_apiserver_oidc is changed)

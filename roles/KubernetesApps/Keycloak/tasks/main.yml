@@ -564,6 +564,7 @@
                     )
                     existing_ad = next((c for c in (comps or []) if c.get("name") == ad_name), None)
                 else:
+                    old_url = (existing_ad.get("config") or {}).get("connectionUrl")
                     comp_payload["id"] = existing_ad["id"]
                     st, err = req(
                         "PUT",
@@ -573,6 +574,8 @@
                     )
                     if st not in (200, 204):
                         raise SystemExit(f"Failed updating AD LDAP component: HTTP {st} {err}")
+                    if old_url != [ad_url]:
+                        changed = True
 
                 if existing_ad and existing_ad.get("id"):
                     st, sync_res = req(

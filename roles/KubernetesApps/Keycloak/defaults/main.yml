@@ -18,7 +18,7 @@ keycloak_deploy_defaults:
   ad_ldap:
     enabled: true
     name: "homelab-active-directory"
-    url: "ldap://{{ networks[_keycloak_primary_network].dns.primary if (networks is defined and (_keycloak_primary_network in networks)) else '' }}:389"
+    url: "ldaps://{{ networks[_keycloak_primary_network].dns.primary if (networks is defined and (_keycloak_primary_network in networks)) else '' }}:636"
     base_dn: "{{ 'DC=' ~ (domain.split('.') | join(',DC=')) }}"
     bind_dn: "Administrator@{{ domain }}"
 

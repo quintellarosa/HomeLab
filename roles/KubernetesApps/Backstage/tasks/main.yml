@@ -256,6 +256,36 @@
       register: _backstage_ns_apply
       changed_when: "'created' in _backstage_ns_apply.stdout"
 
+    - name: Ensure Backstage manifest directory exists
+      ansible.builtin.file:
+        path: "{{ backstage_manifest_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Render Backstage Kubernetes read-only RBAC manifest
+      ansible.builtin.template:
+        src: backstage-k8s-rbac.yaml.j2
+        dest: "{{ backstage_manifest_dir }}/{{ backstage_name }}-k8s-rbac.yaml"
+        owner: root
+        group: root
+        mode: "0644"
+      when: backstage_kubernetes_enabled | bool
+
+    - name: Apply Backstage Kubernetes read-only RBAC manifest
+      ansible.builtin.command:
+        cmd: >-
+          kubectl --kubeconfig {{ backstage_kubeconfig }}
+          apply -f {{ backstage_manifest_dir }}/{{ backstage_name }}-k8s-rbac.yaml
+      when:
+        - backstage_kubernetes_enabled | bool
+        - not ansible_check_mode
+      register: _backstage_k8s_rbac_apply
+      changed_when: >-
+        ('created' in _backstage_k8s_rbac_apply.stdout)
+        or ('configured' in _backstage_k8s_rbac_apply.stdout)
+
     - name: Create or update Backstage database, OIDC, GitLab OAuth, and backend Secret
       when: not ansible_check_mode
       no_log: true
@@ -269,6 +299,7 @@
             import secrets
             import subprocess
             import sys
+            import time
 
             (
                 kubeconfig,
@@ -293,10 +324,13 @@
                 oidc_meta_url,
                 oidc_client_id,
                 oidc_client_secret,
-            ) = sys.argv[1:23]
+                k8s_enabled_str,
+                k8s_token_secret_name,
+            ) = sys.argv[1:25]
 
             gitlab_enabled = gitlab_enabled_str.lower() == "true"
             oidc_enabled = oidc_enabled_str.lower() == "true"
+            k8s_enabled = k8s_enabled_str.lower() == "true"
 
             def get_secret_map(target_ns, target_name):
                 try:
@@ -423,6 +457,33 @@
                 string_data["GITLAB_CLIENT_ID"] = gitlab_client_id
                 string_data["GITLAB_CLIENT_SECRET"] = gitlab_client_secret
 
+            k8s_active = False
+            if k8s_enabled and k8s_token_secret_name:
+                k8s_token = ""
+                k8s_ca_b64 = ""
+                for _attempt in range(15):
+                    try:
+                        raw = subprocess.check_output(
+                            [
+                                "kubectl", "--kubeconfig", kubeconfig,
+                                "-n", ns, "get", "secret", k8s_token_secret_name, "-o", "json",
+                            ],
+                            stderr=subprocess.DEVNULL,
+                            text=True,
+                        )
+                        sec_data = json.loads(raw).get("data") or {}
+                        if sec_data.get("token") and sec_data.get("ca.crt"):
+                            k8s_token = base64.b64decode(sec_data["token"]).decode()
+                            k8s_ca_b64 = sec_data["ca.crt"]
+                            break
+                    except subprocess.CalledProcessError:
+                        pass
+                    time.sleep(1)
+                if k8s_token and k8s_ca_b64:
+                    string_data["K8S_SERVICE_ACCOUNT_TOKEN"] = k8s_token
+                    string_data["K8S_CLUSTER_CA_DATA"] = k8s_ca_b64
+                    k8s_active = True
+
             secret = {
                 "apiVersion": "v1",
                 "kind": "Secret",
@@ -439,6 +500,7 @@
                 "apply": out,
                 "oidc_active": oidc_active,
                 "gitlab_active": gitlab_active,
+                "k8s_active": k8s_active,
             }))
           - "{{ backstage_kubeconfig }}"
           - "{{ backstage_namespace }}"
@@ -462,12 +524,14 @@
           - "{{ backstage_oidc_metadata_url }}"
           - "{{ backstage_oidc_client_id }}"
           - "{{ backstage_oidc_client_secret }}"
+          - "{{ backstage_kubernetes_enabled | string }}"
+          - "{{ backstage_kubernetes_sa_name }}-token"
       register: _backstage_secret_apply
       changed_when: >-
         ('created' in (_backstage_secret_apply.stdout | default('')))
         or ('configured' in (_backstage_secret_apply.stdout | default('')))
 
-    - name: Record active Backstage authentication providers
+    - name: Record active Backstage authentication providers and Kubernetes plugin status
       ansible.builtin.set_fact:
         _backstage_oidc_active: >-
           {{
@@ -480,6 +544,12 @@
             ((_backstage_secret_apply.stdout | default('{}') | from_json).gitlab_active | default(false))
             if (not ansible_check_mode)
             else (backstage_gitlab_auth_enabled | bool)
+          }}
+        _backstage_k8s_active: >-
+          {{
+            ((_backstage_secret_apply.stdout | default('{}') | from_json).k8s_active | default(false))
+            if (not ansible_check_mode)
+            else (backstage_kubernetes_enabled | bool)
           }}
 
     - name: Check if HomeLab Root CA certificate file exists for Backstage Node.js trust
@@ -502,14 +572,6 @@
       changed_when: >-
         ('created' in _backstage_ca_secret_apply.stdout)
         or ('configured' in _backstage_ca_secret_apply.stdout)
-
-    - name: Ensure Backstage manifest directory exists
-      ansible.builtin.file:
-        path: "{{ backstage_manifest_dir }}"
-        state: directory
-        owner: root
-        group: root
-        mode: "0755"
 
     - name: Render Backstage Kubernetes manifests
       ansible.builtin.template:
@@ -542,6 +604,7 @@
           (_backstage_secret_apply is changed)
           or (_backstage_ca_secret_apply is changed)
           or (('configmap/' ~ backstage_name ~ '-app-config configured') in (_backstage_manifest_apply.stdout | default('')))
+          or (('configmap/' ~ backstage_name ~ '-homelab-catalog configured') in (_backstage_manifest_apply.stdout | default('')))
         - "'deployment.apps/' ~ backstage_name ~ ' created' not in (_backstage_manifest_apply.stdout | default(''))"
       changed_when: true
 
@@ -559,6 +622,6 @@
         msg: >-
           Backstage ({{ backstage_image }}) is active in namespace '{{ backstage_namespace }}'
           connected to external PostgreSQL {{ backstage_pg_host }}:{{ backstage_pg_port }}/{{ backstage_pg_database }} (pluginDivisionMode: schema).
-          Auth providers: OIDC={{ _backstage_oidc_active }}, GitLab={{ _backstage_gitlab_active }}, RBAC={{ backstage_rbac_enabled }}.
+          Auth providers: OIDC={{ _backstage_oidc_active }}, GitLab={{ _backstage_gitlab_active }}, RBAC={{ backstage_rbac_enabled }}, KubernetesPlugin={{ _backstage_k8s_active }}.
           Web UI: https://{{ backstage_hostname }}.
       when: (_backstage_manifest_apply is changed) or (_backstage_secret_apply is changed)

@@ -13,3 +13,15 @@ win_ad_install_dns: true
 # Automatically handle Windows Server reboots required by feature install or DC promotion
 win_ad_reboot: true
 win_ad_reboot_timeout: 600
+
+# LDAPS (LDAP over TLS on TCP/636) via HomeLab cert-manager ClusterIssuer ('homelab-ca')
+# Required by Windows Server 2025 AD DS (enforces LDAP signing by default) so Keycloak & other clients bind over LDAPS.
+win_ad_ldaps_enabled: true
+win_ad_ldaps_k8s_host: "{{ (groups['k8s_local_master'] | default([])) | first | default('localhost') }}"
+win_ad_ldaps_cert_manager_namespace: "cert-manager"
+win_ad_ldaps_cert_manager_issuer: "homelab-ca"
+win_ad_ldaps_cert_name: "{{ inventory_hostname | lower }}-ldaps"
+win_ad_ldaps_cert_secret_name: "{{ win_ad_ldaps_cert_name }}-tls"
+win_ad_ldaps_fqdn: "{{ inventory_hostname }}.{{ win_ad_domain_name }}"
+win_ad_ldaps_cert_duration: "8760h"
+win_ad_ldaps_cert_renew_before: "720h"

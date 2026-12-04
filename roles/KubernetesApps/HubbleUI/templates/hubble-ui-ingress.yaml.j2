@@ -1,0 +1,25 @@
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ hubble_ui_name }}-ingress
+  namespace: {{ hubble_ui_namespace }}
+  annotations:
+    cert-manager.io/cluster-issuer: {{ hubble_ui_cert_manager_issuer }}
+spec:
+  ingressClassName: {{ hubble_ui_ingress_class_name }}
+  tls:
+    - hosts:
+        - {{ hubble_ui_hostname }}
+      secretName: {{ hubble_ui_tls_secret_name }}
+  rules:
+    - host: {{ hubble_ui_hostname }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ hubble_ui_service_name }}
+                port:
+                  number: {{ hubble_ui_service_port | int }}
