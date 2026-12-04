@@ -38,6 +38,10 @@ vault_argocd_admin_password: "CHANGE_ME_StrongArgoCdAdmin2026"
 # Optional: leave unset to auto-provision and sync from Keycloak
 # vault_argocd_oidc_client_secret: "CHANGE_ME_ArgoCdOidcClientSecret2026"
 
+# Headlamp Kubernetes Web UI (no external PostgreSQL required)
+# Optional: leave unset to auto-provision and sync from Keycloak
+# vault_headlamp_oidc_client_secret: "CHANGE_ME_HeadlampOidcClientSecret2026"
+
 # RomM (romm.app retro game manager)
 vault_romm_pg_password: "CHANGE_ME_StrongRommDbPass2026"
 # Optional: leave unset to auto-generate JWT signing key / auto-sync Keycloak OIDC

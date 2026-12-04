@@ -1,0 +1,196 @@
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ headlamp_name }}
+  namespace: {{ headlamp_namespace }}
+{% if headlamp_sa_token_enabled | bool %}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ headlamp_name }}-admin
+  namespace: {{ headlamp_namespace }}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ headlamp_name }}-admin-token
+  namespace: {{ headlamp_namespace }}
+  annotations:
+    kubernetes.io/service-account.name: {{ headlamp_name }}-admin
+type: kubernetes.io/service-account-token
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ headlamp_name }}-admin
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: cluster-admin
+subjects:
+  - kind: ServiceAccount
+    name: {{ headlamp_name }}-admin
+    namespace: {{ headlamp_namespace }}
+{% endif %}
+{% if (_headlamp_oidc_active | default(false) | bool) and ((headlamp_oidc_admin_users | default([]) | length) > 0) %}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ headlamp_name }}-oidc-admins
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: cluster-admin
+subjects:
+{% for _u in (headlamp_oidc_admin_users | reject('equalto', '') | unique | list) %}
+  - kind: User
+    apiGroup: rbac.authorization.k8s.io
+    name: {{ _u }}
+{% endfor %}
+{% endif %}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ headlamp_name }}
+  namespace: {{ headlamp_namespace }}
+  labels:
+    app.kubernetes.io/name: {{ headlamp_name }}
+spec:
+  replicas: 1
+  revisionHistoryLimit: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ headlamp_name }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: {{ headlamp_name }}
+    spec:
+      serviceAccountName: {{ headlamp_name }}
+      containers:
+        - name: headlamp
+          image: {{ headlamp_image }}
+          imagePullPolicy: IfNotPresent
+          args:
+            - "-in-cluster"
+            - "-listen-addr=0.0.0.0"
+            - "-port={{ headlamp_port }}"
+            - "-plugins-dir=/headlamp/plugins"
+{% if _headlamp_oidc_active | default(false) | bool %}
+            - "-oidc-client-id=$(OIDC_CLIENT_ID)"
+            - "-oidc-client-secret=$(OIDC_CLIENT_SECRET)"
+            - "-oidc-idp-issuer-url=$(OIDC_ISSUER_URL)"
+            - "-oidc-scopes=$(OIDC_SCOPES)"
+            - "-oidc-callback-url=https://{{ headlamp_hostname }}/oidc-callback"
+{% endif %}
+          ports:
+            - name: http
+              containerPort: {{ headlamp_port }}
+              protocol: TCP
+{% if (_headlamp_oidc_active | default(false) | bool) or (_headlamp_ca_bundle_created | default(false) | bool) %}
+          env:
+{% if _headlamp_oidc_active | default(false) | bool %}
+            - name: OIDC_CLIENT_ID
+              valueFrom:
+                secretKeyRef:
+                  name: {{ headlamp_oidc_secret_name }}
+                  key: OIDC_CLIENT_ID
+            - name: OIDC_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ headlamp_oidc_secret_name }}
+                  key: OIDC_CLIENT_SECRET
+            - name: OIDC_ISSUER_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ headlamp_oidc_secret_name }}
+                  key: OIDC_ISSUER_URL
+            - name: OIDC_SCOPES
+              valueFrom:
+                secretKeyRef:
+                  name: {{ headlamp_oidc_secret_name }}
+                  key: OIDC_SCOPES
+{% endif %}
+{% if _headlamp_ca_bundle_created | default(false) | bool %}
+            - name: SSL_CERT_FILE
+              value: "/etc/headlamp-ca/ca-certificates.crt"
+{% endif %}
+{% endif %}
+{% if _headlamp_ca_bundle_created | default(false) | bool %}
+          volumeMounts:
+            - name: headlamp-ca-bundle
+              mountPath: /etc/headlamp-ca
+              readOnly: true
+{% endif %}
+          readinessProbe:
+            httpGet:
+              path: /
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 20
+            timeoutSeconds: 5
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 256Mi
+{% if _headlamp_ca_bundle_created | default(false) | bool %}
+      volumes:
+        - name: headlamp-ca-bundle
+          secret:
+            secretName: {{ headlamp_ca_secret_name }}
+{% endif %}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ headlamp_name }}
+  namespace: {{ headlamp_namespace }}
+  labels:
+    app.kubernetes.io/name: {{ headlamp_name }}
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: {{ headlamp_name }}
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+      protocol: TCP
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ headlamp_name }}-ingress
+  namespace: {{ headlamp_namespace }}
+  annotations:
+    cert-manager.io/cluster-issuer: {{ headlamp_cert_manager_issuer }}
+spec:
+  ingressClassName: {{ headlamp_ingress_class_name }}
+  tls:
+    - hosts:
+        - {{ headlamp_hostname }}
+      secretName: {{ headlamp_tls_secret_name }}
+  rules:
+    - host: {{ headlamp_hostname }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ headlamp_name }}
+                port:
+                  number: 80

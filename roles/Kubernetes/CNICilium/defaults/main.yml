@@ -33,10 +33,10 @@ cilium_ingress_loadbalancer_mode: "shared"
 # 1 replica for single-node homelab clusters; increase to 2+ for HA multi-node clusters.
 cilium_operator_replicas: 1
 
-# Observability (Hubble)
+# Observability (Hubble — auto-enables UI when HubbleUI is declared in cluster deploys:)
 cilium_hubble_enabled: true
 cilium_hubble_relay_enabled: true
-cilium_hubble_ui_enabled: false
+cilium_hubble_ui_enabled: "{{ (deploys is defined and deploys is mapping and 'HubbleUI' in deploys) | bool }}"
 
 # Libvirt NIC awareness (inventory 'bind_to_interface' / 'attached_networks' prevail)
 cilium_bind_libvirt_nic: true

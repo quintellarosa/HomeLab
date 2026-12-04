@@ -444,8 +444,12 @@ all:
                   sslmode: "prefer"
                   database: "backstage"
                   user: "backstage"
+                kubernetes:
+                  enabled: true
               ArgoCD: {}
               Crossplane: {}
+              Headlamp: {}
+              HubbleUI: {}
               RomM:
                 postgresql:
                   host: "{{ networks.lab01.gateway }}"

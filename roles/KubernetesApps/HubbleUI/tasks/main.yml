@@ -1,0 +1,136 @@
+---
+- name: Ensure OS family is supported by HubbleUI role
+  ansible.builtin.assert:
+    that:
+      - ansible_facts['os_family'] in ['Debian', 'RedHat', 'Suse']
+    fail_msg: "Unsupported OS family '{{ ansible_facts['os_family'] }}' for HubbleUI role (supported: Debian, RedHat, Suse)."
+
+# ---------------------------------------------------------------------------
+# 1. Verify Cilium CNI and running Kubernetes Master
+# ---------------------------------------------------------------------------
+- name: Skip HubbleUI when cluster CNI is not cilium
+  ansible.builtin.debug:
+    msg: "Skipping HubbleUI role because cluster CNI is '{{ cni | default('cilium') }}' (expected 'cilium')."
+  when: (cni | default('cilium') | lower) != 'cilium'
+
+- name: Check Kubernetes master files and Cilium CLI on target host
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  loop:
+    - "{{ hubble_ui_kubeconfig }}"
+    - "{{ hubble_ui_apiserver_manifest }}"
+    - "{{ hubble_ui_cilium_cli }}"
+  register: _hubble_ui_prereq_files
+  when: (cni | default('cilium') | lower) == 'cilium'
+
+- name: Check if Kubernetes Master is running on this host
+  ansible.builtin.command:
+    cmd: >-
+      kubectl --kubeconfig {{ hubble_ui_kubeconfig }}
+      get nodes -l node-role.kubernetes.io/control-plane
+      --no-headers
+  register: _hubble_ui_master_running_cmd
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when:
+    - (cni | default('cilium') | lower) == 'cilium'
+    - _hubble_ui_prereq_files.results[0].stat.exists
+    - _hubble_ui_prereq_files.results[1].stat.exists
+
+- name: Record whether HubbleUI prerequisites are met
+  ansible.builtin.set_fact:
+    _hubble_ui_ready: >-
+      {{
+        ((cni | default('cilium') | lower) == 'cilium')
+        and (_hubble_ui_prereq_files.results[0].stat.exists | default(false))
+        and (_hubble_ui_prereq_files.results[1].stat.exists | default(false))
+        and (_hubble_ui_prereq_files.results[2].stat.exists | default(false))
+        and (_hubble_ui_master_running_cmd.rc | default(1) == 0)
+        and ((_hubble_ui_master_running_cmd.stdout | default('') | trim | length) > 0)
+      }}
+
+- name: Skip HubbleUI when prerequisites are missing
+  ansible.builtin.debug:
+    msg: >-
+      Skipping HubbleUI role: requires Cilium CNI, Cilium CLI ({{ hubble_ui_cilium_cli }}), and a running Kubernetes Master.
+  when:
+    - (cni | default('cilium') | lower) == 'cilium'
+    - not (_hubble_ui_ready | bool)
+
+# ---------------------------------------------------------------------------
+# 2. Enable Cilium Hubble UI and expose it over trusted HTTPS Ingress
+# ---------------------------------------------------------------------------
+- name: Enable Cilium Hubble UI and configure HTTPS Ingress
+  when: _hubble_ui_ready | bool
+  block:
+    - name: Check whether Hubble UI deployment already exists in {{ hubble_ui_namespace }}
+      ansible.builtin.command:
+        cmd: >-
+          kubectl --kubeconfig {{ hubble_ui_kubeconfig }}
+          -n {{ hubble_ui_namespace }}
+          get deployment {{ hubble_ui_name }}
+      register: _hubble_ui_existing_deploy
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Enable Cilium Hubble Relay and Hubble UI via Cilium CLI
+      ansible.builtin.command:
+        cmd: >-
+          {{ hubble_ui_cilium_cli }} hubble enable
+          --kubeconfig {{ hubble_ui_kubeconfig }}
+          --namespace {{ hubble_ui_namespace }}
+          --relay
+          --ui
+      when:
+        - not ansible_check_mode
+        - _hubble_ui_existing_deploy.rc != 0
+      register: _hubble_ui_enabled_cmd
+      changed_when: true
+
+    - name: Wait for Hubble Relay and Hubble UI deployments to become Ready
+      ansible.builtin.command:
+        cmd: >-
+          kubectl --kubeconfig {{ hubble_ui_kubeconfig }}
+          -n {{ hubble_ui_namespace }}
+          rollout status deployment/{{ item }} --timeout=180s
+      loop:
+        - hubble-relay
+        - "{{ hubble_ui_name }}"
+      when: not ansible_check_mode
+      changed_when: false
+
+    - name: Ensure Hubble UI manifest directory exists
+      ansible.builtin.file:
+        path: "{{ hubble_ui_manifest_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Render Hubble UI HTTPS Ingress manifest
+      ansible.builtin.template:
+        src: hubble-ui-ingress.yaml.j2
+        dest: "{{ hubble_ui_manifest_dir }}/{{ hubble_ui_name }}-ingress.yaml"
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Apply Hubble UI HTTPS Ingress manifest
+      ansible.builtin.command:
+        cmd: >-
+          kubectl --kubeconfig {{ hubble_ui_kubeconfig }}
+          apply -f {{ hubble_ui_manifest_dir }}/{{ hubble_ui_name }}-ingress.yaml
+      when: not ansible_check_mode
+      register: _hubble_ui_ingress_apply
+      changed_when: >-
+        ('created' in _hubble_ui_ingress_apply.stdout)
+        or ('configured' in _hubble_ui_ingress_apply.stdout)
+
+    - name: Report Hubble UI deployment summary
+      ansible.builtin.debug:
+        msg: >-
+          Cilium Hubble UI is active in namespace '{{ hubble_ui_namespace }}'.
+          Web UI: https://{{ hubble_ui_hostname }}.
+      when: (_hubble_ui_enabled_cmd is changed) or (_hubble_ui_ingress_apply is changed)

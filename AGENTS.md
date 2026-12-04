@@ -44,7 +44,7 @@ This repository automates a personal HomeLab workstation (**Dell Precision 7550*
   - `WindowsDomainServices` → `DomainController` (`ansible_host: "{{ networks[nics.nic01.source].dns.primary }}"`, SSH + PowerShell, `Administrator`, uses `~/.ssh/id_ed25519` on CLI and AWX Machine Credential in AWX; collections declared in `collections/requirements.yml`)
   - `PostgreSQL` → `DellPrecision7550`, `LclLnxLabPSQL01`
   - `pgAdmin` → `DellPrecision7550`
-  - `KubernetesClusters` → `Precision7550` (`k8s_local_master` → `DellPrecision7550`, `allow_running_pods: true`, `bind_to_interface: "lab01"`, `deploys: {AWX, GitLab, Keycloak, Backstage, ArgoCD, Crossplane, RomM}`), `k8s_main`, `k8s_aws`.
+  - `KubernetesClusters` → `Precision7550` (`k8s_local_master` → `DellPrecision7550`, `allow_running_pods: true`, `bind_to_interface: "lab01"`, `deploys: {AWX, GitLab, Keycloak, Backstage, ArgoCD, Crossplane, Headlamp, HubbleUI, RomM}`), `k8s_main`, `k8s_aws`.
 
 ### Roles Layout (`ansible.cfg` `roles_path`)
 Roles are grouped into category subdirectories resolved automatically via `roles_path` in `ansible.cfg` (playbooks and `Deploys` reference roles by their short name):
@@ -53,7 +53,7 @@ Roles are grouped into category subdirectories resolved automatically via `roles
 - `roles/Infrastructure/`: `NetworkValidation`, `Docker`, `SplitDNS`
 - `roles/DBManagers/`: `PostgreSQL`, `pgAdmin`
 - `roles/Kubernetes/`: `Master`, `CNICilium`, `MetalLB`, `CertManager`, `StorageClass`, `Deploys`
-- `roles/KubernetesApps/`: `AWXOperator`, `AWX`, `GitLabCEOmnibus`, `Keycloak`, `Backstage`, `ArgoCD`, `Crossplane`, `RomM`
+- `roles/KubernetesApps/`: `AWXOperator`, `AWX`, `GitLabCEOmnibus`, `Keycloak`, `Backstage`, `ArgoCD`, `Crossplane`, `Headlamp`, `HubbleUI`, `RomM`
 - `roles/WindowsServer/`: `ActiveDirectoryDomainServices`, `DNS`, `DHCP`
 
 ### Playbooks
@@ -98,10 +98,11 @@ Roles are grouped into category subdirectories resolved automatically via `roles
 - **Platform Apps**:
   - **AWX**: Rewrite `gcr.io/kubebuilder/kube-rbac-proxy:v0.15.0` → `quay.io/brancz/kube-rbac-proxy:v0.15.0`; `ReadWriteOnce` projects PVC.
   - **GitLab CE 19.6**: Copy CA via `FileUtils.cp` (`EROFS`), `max_locks_per_transaction = 512`, `monitoring_whitelist`, `organization_id` on `Doorkeeper::Application`.
-  - **Backstage / RHDH 1.9**: `emptyDir` at `/opt/app-root/src/dynamic-plugins-root`, `ensureExists: false` + `ensureSchemaExists: true`, `dangerouslyAllowSignInWithoutUserInCatalog: true` inside each resolver.
+  - **Backstage / RHDH 1.9**: `emptyDir` at `/opt/app-root/src/dynamic-plugins-root`, `ensureExists: false` + `ensureSchemaExists: true`, `dangerouslyAllowSignInWithoutUserInCatalog: true` inside each resolver, built-in `backstage-plugin-kubernetes` + `backstage-plugin-kubernetes-backend-dynamic` with read-only `backstage-k8s-reader` RBAC and HomeLab component catalog.
+  - **Headlamp & Hubble UI**: `Headlamp` auto-provisions its Keycloak OIDC client, configures `kube-apiserver` OIDC flags (keeping backups outside `/etc/kubernetes/manifests/`), provides a `headlamp-admin-token` fallback Secret, and mounts a combined CA bundle (`SSL_CERT_FILE`). `HubbleUI` enables Cilium Hubble Relay + UI and exposes `https://hubble.<domain>` (`CNICilium` auto-preserves `hubble.ui.enabled` when `HubbleUI` is in `deploys:`).
   - **Argo CD v3.x**: `kubectl apply --server-side --force-conflicts`.
   - **RomM 5.4.1**: `ROMM_DB_DRIVER=postgresql`, set `enableServiceLinks: false` + explicit `ROMM_PORT: "8080"` (K8s Service named `romm` otherwise injects `ROMM_PORT=tcp://<ip>:80` and breaks nginx), Folder Structure B requires explicit `filesystem.structure` in `/romm/config/config.yml`, merge system + HomeLab CA into one bundle mounted over `/etc/ssl/certs/ca-certificates.crt` with `REQUESTS_CA_BUNDLE` & `CURL_CA_BUNDLE` (never set `SSL_CERT_FILE` — RomM's `/docker-entrypoint.sh` reads any `*_FILE` env var into an env var and triggers `Argument list too long`).
-  - **Windows Server DNS (`ansible.windows` 3.3.0)**: Use native `DnsServer` PowerShell cmdlets instead of buggy `win_dns_zone`.
+  - **Windows Server AD DS & DNS (`ansible.windows` 3.3.0)**: Use native `DnsServer` PowerShell cmdlets instead of buggy `win_dns_zone`. Windows Server 2025 AD DS enforces LDAP signing by default; `ActiveDirectoryDomainServices` issues a `homelab-ca` `cert-manager` LDAPS certificate (FQDN + IP SANs), installs it + Root CA on `DomainController`, reloads NTDS online (`renewServerCertificate`), and `Keycloak` binds over `ldaps://<dc_ip>:636` using `KC_TRUSTSTORE_PATHS`.
 
 ---
 

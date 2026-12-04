@@ -1,0 +1,76 @@
+---
+# Object-like role defaults recursively overridden by inventory 'deploys.Headlamp' (inventory prevails)
+headlamp_deploy_defaults:
+  name: "headlamp"
+  namespace: "headlamp"
+  image: "ghcr.io/headlamp-k8s/headlamp:latest"
+  hostname: "headlamp.{{ domain }}"
+  oidc:
+    enabled: true
+    realm: "homelab"
+    client_id: "headlamp"
+    scopes: "openid,profile,email"
+    configure_apiserver: true
+    username_claim: "preferred_username"
+    username_prefix: "-"
+    groups_claim: "groups"
+    groups_prefix: "oidc:"
+    admin_users:
+      - "administrator"
+      - "admin"
+      - "{{ target_user | default(lookup('ansible.builtin.env', 'SUDO_USER') or lookup('ansible.builtin.env', 'USER'), true) }}"
+  service_account_token:
+    enabled: true
+
+_headlamp_cfg: >-
+  {{
+    headlamp_deploy_defaults
+    | combine(
+        (deploys.Headlamp | default({}))
+        if (deploys is defined and deploys is mapping and deploys.Headlamp is defined and deploys.Headlamp is mapping)
+        else {},
+        recursive=True
+      )
+  }}
+
+# Headlamp Kubernetes Web UI placement & image
+headlamp_name: "{{ _headlamp_cfg.name }}"
+headlamp_namespace: "{{ _headlamp_cfg.namespace }}"
+headlamp_image: "{{ _headlamp_cfg.image }}"
+headlamp_manifest_dir: "/etc/kubernetes/headlamp"
+headlamp_port: 4466
+
+# Web UI & TLS settings (follows global inventory 'domain')
+headlamp_hostname: "{{ _headlamp_cfg.hostname }}"
+headlamp_keycloak_hostname: "keycloak.{{ domain }}"
+headlamp_ingress_class_name: "cilium"
+headlamp_cert_manager_issuer: "homelab-ca"
+headlamp_tls_secret_name: "{{ headlamp_name }}-tls-secret"
+
+# HomeLab Private Root CA trust (combined system + HomeLab CA bundle mounted into Headlamp & kube-apiserver)
+headlamp_ca_cert_file: "/etc/kubernetes/homelab-root-ca.crt"
+headlamp_ca_secret_name: "{{ headlamp_name }}-ca-bundle"
+
+# Automatic Keycloak OIDC SSO + kube-apiserver OIDC wiring
+headlamp_oidc_enabled: "{{ _headlamp_cfg.oidc.enabled }}"
+headlamp_oidc_keycloak_realm: "{{ _headlamp_cfg.oidc.realm }}"
+headlamp_oidc_keycloak_admin_user: "admin"
+headlamp_oidc_keycloak_admin_password: "{{ vault_keycloak_admin_password | default('') }}"
+headlamp_oidc_client_id: "{{ _headlamp_cfg.oidc.client_id }}"
+headlamp_oidc_client_secret: "{{ vault_headlamp_oidc_client_secret | default('') }}"
+headlamp_oidc_scopes: "{{ _headlamp_cfg.oidc.scopes }}"
+headlamp_oidc_issuer_url: "https://{{ headlamp_keycloak_hostname }}/realms/{{ headlamp_oidc_keycloak_realm }}"
+headlamp_oidc_configure_apiserver: "{{ _headlamp_cfg.oidc.configure_apiserver }}"
+headlamp_oidc_username_claim: "{{ _headlamp_cfg.oidc.username_claim }}"
+headlamp_oidc_username_prefix: "{{ _headlamp_cfg.oidc.username_prefix }}"
+headlamp_oidc_groups_claim: "{{ _headlamp_cfg.oidc.groups_claim }}"
+headlamp_oidc_groups_prefix: "{{ _headlamp_cfg.oidc.groups_prefix }}"
+headlamp_oidc_admin_users: "{{ _headlamp_cfg.oidc.admin_users }}"
+headlamp_oidc_secret_name: "{{ headlamp_name }}-oidc"
+
+# ServiceAccount fallback token (works even if Keycloak/AD is temporarily offline)
+headlamp_sa_token_enabled: "{{ _headlamp_cfg.service_account_token.enabled }}"
+
+# Kubernetes control-plane detection paths (kubeadm master)
+headlamp_kubeconfig: "/etc/kubernetes/admin.conf"
+headlamp_apiserver_manifest: "/etc/kubernetes/manifests/kube-apiserver.yaml"

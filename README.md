@@ -408,10 +408,12 @@ Self-hosted platform applications deployed onto Kubernetes clusters via `deploys
 | `AWXOperator` | Deploys the AWX Operator into Kubernetes (invoked automatically before `AWX` by `Deploys`). |
 | `AWX` | Provisions AWX's external PostgreSQL database and deploys AWX over HTTPS with Cilium Ingress and `homelab-ca` TLS. |
 | `GitLabCEOmnibus` | Provisions GitLab's external PostgreSQL database and deploys GitLab CE Omnibus with HomeLab CA trust and HTTPS Ingress. |
-| `Keycloak` | Provisions Keycloak's external PostgreSQL database, deploys Keycloak over HTTPS, creates the `homelab` realm, configures Active Directory LDAP federation, and exports OIDC client secrets. |
-| `Backstage` | Provisions Backstage's external PostgreSQL database and deploys Red Hat Developer Hub (Backstage) with Keycloak OIDC + GitLab OAuth sign-in and RBAC Admin UI. |
+| `Keycloak` | Provisions Keycloak's external PostgreSQL database, deploys Keycloak over HTTPS, creates the `homelab` realm, configures Active Directory LDAPS (`ldaps://...:636`) federation trusted via HomeLab Root CA, and exports OIDC client secrets. |
+| `Backstage` | Provisions Backstage's external PostgreSQL database and deploys Red Hat Developer Hub (Backstage) with Keycloak OIDC + GitLab OAuth sign-in, RBAC Admin UI, and the Kubernetes plugin (read-only cluster RBAC + HomeLab component catalog). |
 | `ArgoCD` | Deploys Argo CD v3.x with server-side apply, HomeLab CA trust, Keycloak OIDC SSO, Cilium HTTPS Ingress, and the matching `argocd` CLI. |
 | `Crossplane` | Installs Helm and the `crossplane` CLI, syncs the HomeLab Root CA bundle for private registries, and deploys Crossplane via its official Helm chart with declarative provider/function/configuration package support. |
+| `Headlamp` | Deploys the Headlamp Kubernetes graphical web UI with automatic Keycloak OIDC SSO (plus `kube-apiserver` OIDC wiring and a fallback `headlamp-admin-token` Secret), HomeLab CA trust, and Cilium HTTPS Ingress (`https://headlamp.<domain>`). |
+| `HubbleUI` | Enables Cilium Hubble Relay + Hubble UI and exposes the live visual pod/service network flow map over trusted Cilium HTTPS Ingress (`https://hubble.<domain>`). |
 | `RomM` | Provisions RomM's external PostgreSQL database and deploys RomM (Folder Structure B, host game library mount, combined CA bundle, and Keycloak OIDC SSO). |
 
 ### 7. `roles/WindowsServer/`
@@ -419,7 +421,7 @@ Windows Server 2025 Domain Controller roles (uses `ansible.windows`, `community.
 
 | Role | Description |
 | --- | --- |
-| `ActiveDirectoryDomainServices` | Installs AD DS and promotes the server into an Active Directory forest/domain matching `all.vars.domain`. |
+| `ActiveDirectoryDomainServices` | Installs AD DS, promotes the server into an Active Directory forest/domain matching `all.vars.domain`, and provisions a HomeLab CA-signed LDAPS (`TCP/636`) certificate from `cert-manager` with online NTDS reload. |
 | `DNS` | Configures authoritative forward and reverse DNS zones, upstream forwarders (`networks.<net>.dns.secondary`), and the wildcard ingress A record (`*.<domain>` → `load_balancers.start`). |
 | `DHCP` | Installs and authorizes the Windows DHCP Server role and configures the IPv4 scope, lease pool (`dhcp.pool`), default gateway, DNS server, and domain suffix from `networks`. |
 

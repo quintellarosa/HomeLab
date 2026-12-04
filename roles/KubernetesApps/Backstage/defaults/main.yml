@@ -21,6 +21,15 @@ backstage_deploy_defaults:
     admin_users:
       - "user:default/root"
       - "user:default/administrator"
+  kubernetes:
+    enabled: true
+    cluster_name: "{{ k8s_cluster | default('local') }}"
+    cluster_title: "HomeLab ({{ k8s_cluster | default('local') }})"
+    cluster_url: "https://kubernetes.default.svc"
+    dashboard_url: "https://headlamp.{{ domain }}"
+    dashboard_app: "standard"
+    skip_metrics_lookup: true
+    catalog_components_enabled: true
 
 _backstage_cfg: >-
   {{
@@ -91,6 +100,17 @@ backstage_oidc_client_secret: "{{ vault_backstage_oidc_client_secret | default('
 # Backstage RBAC Admin configuration (enables Administration -> RBAC UI)
 backstage_rbac_enabled: "{{ _backstage_cfg.rbac.enabled }}"
 backstage_rbac_admin_users: "{{ _backstage_cfg.rbac.admin_users }}"
+
+# Backstage Kubernetes plugin configuration (read-only cluster view + HomeLab component catalog)
+backstage_kubernetes_enabled: "{{ _backstage_cfg.kubernetes.enabled }}"
+backstage_kubernetes_cluster_name: "{{ _backstage_cfg.kubernetes.cluster_name }}"
+backstage_kubernetes_cluster_title: "{{ _backstage_cfg.kubernetes.cluster_title }}"
+backstage_kubernetes_cluster_url: "{{ _backstage_cfg.kubernetes.cluster_url }}"
+backstage_kubernetes_dashboard_url: "{{ _backstage_cfg.kubernetes.dashboard_url }}"
+backstage_kubernetes_dashboard_app: "{{ _backstage_cfg.kubernetes.dashboard_app }}"
+backstage_kubernetes_skip_metrics_lookup: "{{ _backstage_cfg.kubernetes.skip_metrics_lookup }}"
+backstage_kubernetes_catalog_components_enabled: "{{ _backstage_cfg.kubernetes.catalog_components_enabled }}"
+backstage_kubernetes_sa_name: "{{ backstage_name }}-k8s-reader"
 
 # Kubernetes control-plane detection paths (kubeadm master)
 backstage_kubeconfig: "/etc/kubernetes/admin.conf"
