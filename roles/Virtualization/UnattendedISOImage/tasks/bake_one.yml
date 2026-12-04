@@ -6,9 +6,9 @@
     - _iso_item.needs_download | bool
     - not ansible_check_mode
   block:
-    - name: Ensure source ISO directory exists before public download
+    - name: Ensure target ISO folder exists before public download
       ansible.builtin.file:
-        path: "{{ unattended_iso_source_dir }}"
+        path: "{{ _iso_item.folder }}"
         state: directory
         owner: "{{ unattended_iso_owner }}"
         group: "{{ unattended_iso_owner }}"
@@ -378,7 +378,7 @@
       - "{{ _iso_item.meta_path }}"
       - "{{ _iso_stage_dir }}"
       - "{{ unattended_iso_owner }}"
-      - "{{ unattended_iso_force_rebuild | string }}"
+      - "{{ force | bool | string }}"
       - "{{ unattended_iso_include_virtio | string }}"
       - "{{ unattended_iso_virtio_cache_file }}"
       - "{{ _iso_item.virtio_os_dir }}"

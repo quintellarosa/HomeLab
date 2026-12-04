@@ -1,14 +1,17 @@
 ---
-# Build unattended OS ISO images from downloaded source ISOs in series
+# Build unattended OS ISO images inside <base_dir>/<Manufacturer>/<Product>/<Family>/<Version>/<Architecture>/
 #
-# Run all matched ISOs:
+# Build all missing unattended ISOs across all folders:
 #   ansible-playbook playbooks/BuildISOs.yml -K --ask-vault-pass
 #
-# Build only specific ISO(s):
-#   ansible-playbook playbooks/BuildISOs.yml -K --ask-vault-pass -e '{"unattended_iso_only": ["Ubuntu 26.04 Server.iso"]}'
+# Filter by any combination of manufacturer, product, family, version, architecture, edition (omit or '*' = all):
+#   ansible-playbook playbooks/BuildISOs.yml -K --ask-vault-pass -e 'manufacturer="Microsoft"'
+#   ansible-playbook playbooks/BuildISOs.yml -K --ask-vault-pass -e 'product="Red Hat Enterprise Linux"'
+#   ansible-playbook playbooks/BuildISOs.yml -K --ask-vault-pass -e 'product="Windows"' -e 'family="Server"'
+#   ansible-playbook playbooks/BuildISOs.yml -K --ask-vault-pass -e 'product="Windows"' -e 'family="Server"' -e 'edition="Standard"'
 #
-# Force rebuild even when already up to date:
-#   ansible-playbook playbooks/BuildISOs.yml -K --ask-vault-pass -e "unattended_iso_force_rebuild=true"
+# Force overwrite even if an unattended ISO already exists in that folder:
+#   ansible-playbook playbooks/BuildISOs.yml -K --ask-vault-pass -e 'force=true'
 - name: Build unattended OS ISO images
   hosts: LibvirtHypervisors
   become: true

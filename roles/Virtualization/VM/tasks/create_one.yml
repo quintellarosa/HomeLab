@@ -211,14 +211,34 @@
                     osinfo_arg = cand
                     break
 
-            # 5. ISO path resolution
+            # 5. ISO path resolution (supports absolute path, subpath under iso_dir, or nested catalog lookup)
             iso_spec = str(os_cfg.get("iso") or "").strip()
             iso_path = ""
             if iso_spec:
-                iso_path = iso_spec if os.path.isabs(iso_spec) else os.path.join(iso_dir, iso_spec)
-                if not os.path.isfile(iso_path):
+                direct_path = iso_spec if os.path.isabs(iso_spec) else os.path.join(iso_dir, iso_spec)
+                if os.path.isfile(direct_path):
+                    iso_path = direct_path
+                elif not os.path.isabs(iso_spec) and os.path.isdir(iso_dir):
+                    target_bn = os.path.basename(iso_spec).lower()
+                    hints = [
+                        str(os_cfg.get(k) or "").strip().lower()
+                        for k in ("manufacturer", "name", "family", "version")
+                        if str(os_cfg.get(k) or "").strip()
+                    ]
+                    matches = []
+                    for walk_root, _dirs, walk_files in os.walk(iso_dir):
+                        for fn in walk_files:
+                            if fn.lower() == target_bn:
+                                full_p = os.path.join(walk_root, fn)
+                                rel_dir = os.path.relpath(walk_root, iso_dir).lower()
+                                score = sum(1 for h in hints if h in rel_dir)
+                                matches.append((score, full_p))
+                    if matches:
+                        matches.sort(key=lambda item: (-item[0], item[1]))
+                        iso_path = matches[0][1]
+                if not iso_path or not os.path.isfile(iso_path):
                     errors.append(
-                        f"ISO file '{iso_path}' not found for VM '{vm_name}'. "
+                        f"ISO file '{iso_spec}' not found under '{iso_dir}' for VM '{vm_name}'. "
                         f"Run 'ansible-playbook playbooks/BuildISOs.yml -K --ask-vault-pass' first or check os.iso."
                     )
 

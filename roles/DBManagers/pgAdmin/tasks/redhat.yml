@@ -1,0 +1,24 @@
+---
+- name: Determine pgAdmin 4 RPM repository baseurl for RedHat / Fedora
+  ansible.builtin.set_fact:
+    _pgadmin_rpm_baseurl: >-
+      {{
+        (_pgadmin_cfg.repository.yum_base_url ~ '/fedora/fedora-$releasever-$basearch')
+        if (ansible_facts['distribution'] == 'Fedora')
+        else (_pgadmin_cfg.repository.yum_base_url ~ '/redhat/rhel-$releasever-$basearch')
+      }}
+
+- name: Import official pgAdmin 4 RPM GPG key
+  ansible.builtin.rpm_key:
+    key: "{{ _pgadmin_cfg.repository.gpg_key_url }}"
+    state: present
+
+- name: Configure official pgAdmin 4 YUM/DNF repository
+  ansible.builtin.yum_repository:
+    name: pgAdmin4
+    description: pgAdmin 4 Official Repository
+    baseurl: "{{ _pgadmin_rpm_baseurl }}"
+    enabled: true
+    gpgcheck: true
+    gpgkey: "{{ _pgadmin_cfg.repository.gpg_key_url }}"
+    state: present

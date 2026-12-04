@@ -127,6 +127,10 @@
   ansible.builtin.include_tasks: pcie_passthrough.yml
   when: kvm_enable_pcie_passthrough | bool
 
+- name: Configure graceful VM shutdown on host poweroff / reboot
+  ansible.builtin.include_tasks: graceful_shutdown.yml
+  when: kvm_graceful_shutdown_enabled | bool
+
 - name: Check if /dev/kvm is present
   ansible.builtin.stat:
     path: /dev/kvm

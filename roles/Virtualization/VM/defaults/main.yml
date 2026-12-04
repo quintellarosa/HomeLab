@@ -2,8 +2,8 @@
 # VM — provision KVM/libvirt VMs from inventory 'VirtualMachines' group
 kvm_vm_owner: "{{ target_user | default(lookup('ansible.builtin.env', 'SUDO_USER') or lookup('ansible.builtin.env', 'USER'), true) }}"
 
-# Directory where baked unattended ISOs live (derived from global inventory 'iso_images.output_dir')
-kvm_vm_iso_dir: "{{ iso_images.output_dir | default('/home/' ~ kvm_vm_owner ~ '/ISO') }}"
+# Root ISO directory organized as <base_dir>/<Manufacturer>/<Product>/<Family>/<Version>/<Architecture>/
+kvm_vm_iso_dir: "{{ iso_images.base_dir | default('/home/' ~ kvm_vm_owner ~ '/ISO') }}"
 
 # Directory where virtual disk images (.qcow2) are created for VMs declaring 'disks:'
 kvm_vm_disk_dir: "/var/lib/libvirt/images"

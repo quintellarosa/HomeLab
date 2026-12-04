@@ -28,6 +28,8 @@
 
     - Docker
     - PostgreSQL
+    - role: pgAdmin
+      when: "'pgAdmin' in group_names"
     - Master
     - CNICilium
     - MetalLB
