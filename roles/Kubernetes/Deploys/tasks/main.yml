@@ -25,11 +25,12 @@
                 'Backstage': ['Backstage'],
                 'ArgoCD': ['ArgoCD'],
                 'Crossplane': ['Crossplane'],
+                'Kaniko': ['Kaniko'],
                 'RomM': ['RomM'],
                 'Headlamp': ['Headlamp'],
                 'HubbleUI': ['HubbleUI']
               } -%}
-          {%- set priority = ['AWX', 'GitLab', 'GitLabCEOmnibus', 'Keycloak', 'Headlamp', 'HubbleUI', 'Backstage', 'ArgoCD', 'Crossplane', 'RomM'] -%}
+          {%- set priority = ['AWX', 'GitLab', 'GitLabCEOmnibus', 'Keycloak', 'Headlamp', 'HubbleUI', 'Backstage', 'ArgoCD', 'Crossplane', 'Kaniko', 'RomM'] -%}
           {%- set ordered_keys = [] -%}
           {%- for k in priority -%}
             {%- if k in deploys -%}

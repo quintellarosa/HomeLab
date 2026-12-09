@@ -322,6 +322,7 @@ all:
                   enabled: true
               ArgoCD: {}
               Crossplane: {}
+              Kaniko: {}
               Headlamp: {}
               HubbleUI: {}
               RomM:

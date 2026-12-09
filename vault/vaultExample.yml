@@ -42,6 +42,13 @@ vault_argocd_admin_password: "CHANGE_ME_StrongArgoCdAdmin2026"
 # Optional: leave unset to auto-provision and sync from Keycloak
 # vault_headlamp_oidc_client_secret: "CHANGE_ME_HeadlampOidcClientSecret2026"
 
+# Kaniko in-cluster container image builder (optional registry push credentials)
+# Supply either a full Docker config.json or a single registry host/user/password:
+# vault_kaniko_docker_config_json: '{"auths":{"registry.example.com":{"auth":"BASE64_USER_PASS"}}}'
+# vault_kaniko_registry_host: "registry.example.com"
+# vault_kaniko_registry_username: "CHANGE_ME_RegistryUser"
+# vault_kaniko_registry_password: "CHANGE_ME_RegistryPassword"
+
 # RomM (romm.app retro game manager)
 vault_romm_pg_password: "CHANGE_ME_StrongRommDbPass2026"
 # Optional: leave unset to auto-generate JWT signing key / auto-sync Keycloak OIDC

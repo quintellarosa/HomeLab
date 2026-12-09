@@ -1,0 +1,74 @@
+---
+# Object-like role defaults recursively overridden by inventory 'deploys.Kaniko' (inventory prevails)
+kaniko_deploy_defaults:
+  name: "kaniko"
+  namespace: "kaniko"
+  # Note: Google archived upstream Kaniko; gcr.io/kaniko-project/executor:v1.24.0 remains the latest
+  # publicly pullable official release. Override 'image' in inventory if mirroring Chainguard's fork.
+  image: "gcr.io/kaniko-project/executor:v1.24.0"
+  debug_image: "gcr.io/kaniko-project/executor:v1.24.0-debug"
+  warmer_image: "gcr.io/kaniko-project/warmer:v1.24.0"
+  cache:
+    enabled: true
+    size: "20Gi"
+    storage_class: ""
+    ttl: "168h"
+    warm_images: []
+  registries: []
+  job:
+    ttl_seconds_after_finished: 3600
+    backoff_limit: 0
+  install_helper_cli: true
+
+_kaniko_cfg: >-
+  {{
+    kaniko_deploy_defaults
+    | combine(
+        (deploys.Kaniko | default({}))
+        if (deploys is defined and deploys is mapping and deploys.Kaniko is defined and deploys.Kaniko is mapping)
+        else {},
+        recursive=True
+      )
+  }}
+
+# Kaniko namespace, images, and manifest directory
+kaniko_name: "{{ _kaniko_cfg.name }}"
+kaniko_namespace: "{{ _kaniko_cfg.namespace }}"
+kaniko_image: "{{ _kaniko_cfg.image }}"
+kaniko_debug_image: "{{ _kaniko_cfg.debug_image }}"
+kaniko_warmer_image: "{{ _kaniko_cfg.warmer_image }}"
+kaniko_manifest_dir: "/etc/kubernetes/kaniko"
+
+# Layer cache PVC (mounted at /cache in Kaniko build Jobs)
+kaniko_cache_enabled: "{{ _kaniko_cfg.cache.enabled | bool }}"
+kaniko_cache_pvc_name: "{{ kaniko_name }}-cache"
+kaniko_cache_size: "{{ _kaniko_cfg.cache.size }}"
+kaniko_cache_storage_class: "{{ _kaniko_cfg.cache.storage_class }}"
+kaniko_cache_ttl: "{{ _kaniko_cfg.cache.ttl }}"
+kaniko_cache_warm_images: "{{ _kaniko_cfg.cache.warm_images }}"
+
+# Registry authentication (mounted at /kaniko/.docker/config.json)
+# Optional: supply 'deploys.Kaniko.registries' (list of {host, username, password}) or vault vars below
+kaniko_docker_config_secret_name: "{{ kaniko_name }}-docker-config"
+kaniko_registries: "{{ _kaniko_cfg.registries }}"
+kaniko_docker_config_json: "{{ vault_kaniko_docker_config_json | default('') }}"
+kaniko_registry_host: "{{ vault_kaniko_registry_host | default('') }}"
+kaniko_registry_username: "{{ vault_kaniko_registry_username | default('') }}"
+kaniko_registry_password: "{{ vault_kaniko_registry_password | default('') }}"
+
+# HomeLab Private Root CA trust bundle (mounted at /kaniko/ssl/certs/additional-ca-cert-bundle.crt)
+kaniko_ca_cert_file: "/etc/kubernetes/homelab-root-ca.crt"
+kaniko_ca_configmap_name: "{{ kaniko_name }}-ca-bundle"
+
+# Build Job lifecycle defaults
+kaniko_job_ttl_seconds_after_finished: "{{ _kaniko_cfg.job.ttl_seconds_after_finished | int }}"
+kaniko_job_backoff_limit: "{{ _kaniko_cfg.job.backoff_limit | int }}"
+
+# Workstation helper CLI (/usr/local/bin/kaniko-build) for launching & streaming Kaniko K8s Jobs
+kaniko_install_helper_cli: "{{ _kaniko_cfg.install_helper_cli | bool }}"
+kaniko_helper_cli_path: "/usr/local/bin/kaniko-build"
+kaniko_default_git_host: "gitlab.{{ domain }}"
+
+# Kubernetes control-plane detection paths (kubeadm master)
+kaniko_kubeconfig: "/etc/kubernetes/admin.conf"
+kaniko_apiserver_manifest: "/etc/kubernetes/manifests/kube-apiserver.yaml"

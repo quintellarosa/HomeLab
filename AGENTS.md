@@ -44,7 +44,7 @@ This repository automates a personal HomeLab workstation (**Dell Precision 7550*
   - `WindowsDomainServices` → `DomainController` (`ansible_host: "{{ networks[nics.nic01.source].dns.primary }}"`, SSH + PowerShell, `Administrator`, uses `~/.ssh/id_ed25519` on CLI and AWX Machine Credential in AWX; collections declared in `collections/requirements.yml`)
   - `PostgreSQL` → `DellPrecision7550`, `LclLnxLabPSQL01`
   - `pgAdmin` → `DellPrecision7550`
-  - `KubernetesClusters` → `Precision7550` (`k8s_local_master` → `DellPrecision7550`, `allow_running_pods: true`, `bind_to_interface: "lab01"`, `deploys: {AWX, GitLab, Keycloak, Backstage, ArgoCD, Crossplane, Headlamp, HubbleUI, RomM}`), `k8s_main`, `k8s_aws`.
+  - `KubernetesClusters` → `Precision7550` (`k8s_local_master` → `DellPrecision7550`, `allow_running_pods: true`, `bind_to_interface: "lab01"`, `deploys: {AWX, GitLab, Keycloak, Backstage, ArgoCD, Crossplane, Kaniko, Headlamp, HubbleUI, RomM}`), `k8s_main`, `k8s_aws`.
 
 ### Roles Layout (`ansible.cfg` `roles_path`)
 Roles are grouped into category subdirectories resolved automatically via `roles_path` in `ansible.cfg` (playbooks and `Deploys` reference roles by their short name):
@@ -53,7 +53,7 @@ Roles are grouped into category subdirectories resolved automatically via `roles
 - `roles/Infrastructure/`: `NetworkValidation`, `Docker`, `SplitDNS`
 - `roles/DBManagers/`: `PostgreSQL`, `pgAdmin`
 - `roles/Kubernetes/`: `Master`, `CNICilium`, `MetalLB`, `CertManager`, `StorageClass`, `Deploys`
-- `roles/KubernetesApps/`: `AWXOperator`, `AWX`, `GitLabCEOmnibus`, `Keycloak`, `Backstage`, `ArgoCD`, `Crossplane`, `Headlamp`, `HubbleUI`, `RomM`
+- `roles/KubernetesApps/`: `AWXOperator`, `AWX`, `GitLabCEOmnibus`, `Keycloak`, `Backstage`, `ArgoCD`, `Crossplane`, `Kaniko`, `Headlamp`, `HubbleUI`, `RomM`
 - `roles/WindowsServer/`: `ActiveDirectoryDomainServices`, `DNS`, `DHCP`
 
 ### Playbooks

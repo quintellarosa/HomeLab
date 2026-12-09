@@ -27,6 +27,8 @@ romm_deploy_defaults:
     disable_userpass_login: false
   metadata:
     hasheous_enabled: true
+  emulatorjs:
+    snes_multitap: true
 
 _romm_cfg: >-
   {{
@@ -99,6 +101,9 @@ romm_disable_userpass_login: "{{ _romm_cfg.oidc.disable_userpass_login }}"
 
 # Metadata providers (Hasheous works free without API keys; optional provider keys loaded from vault)
 romm_hasheous_api_enabled: "{{ _romm_cfg.metadata.hasheous_enabled }}"
+
+# EmulatorJS customizations (SNES Multitap via Snes9x core remap in initContainer)
+romm_snes_multitap: "{{ _romm_cfg.emulatorjs.snes_multitap }}"
 romm_igdb_client_id: "{{ vault_romm_igdb_client_id | default('') }}"
 romm_igdb_client_secret: "{{ vault_romm_igdb_client_secret | default('') }}"
 romm_screenscraper_user: "{{ vault_romm_screenscraper_user | default('') }}"

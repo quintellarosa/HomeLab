@@ -1,0 +1,202 @@
+#!/usr/bin/env python3
+"""Launch and stream a daemonless Kaniko container build Job in Kubernetes.
+
+Managed by Ansible (Kaniko role).
+Examples:
+  kaniko-build --context https://{{ kaniko_default_git_host }}/group/app.git --no-push
+  kaniko-build --context https://{{ kaniko_default_git_host }}/group/app.git --destination registry.example.com/app:v1.0
+  kaniko-build --context git://github.com/org/repo.git#refs/heads/main --dockerfile Dockerfile.prod --destination myreg/app:latest
+"""
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+DEFAULT_NAMESPACE = "{{ kaniko_namespace }}"
+DEFAULT_IMAGE = "{{ kaniko_image }}"
+DEFAULT_DEBUG_IMAGE = "{{ kaniko_debug_image }}"
+DEFAULT_SA = "{{ kaniko_name }}-builder"
+DEFAULT_CACHE_ENABLED = {{ 'True' if (kaniko_cache_enabled | bool) else 'False' }}
+DEFAULT_CACHE_PVC = "{{ kaniko_cache_pvc_name }}"
+DEFAULT_CACHE_TTL = "{{ kaniko_cache_ttl }}"
+DEFAULT_DOCKER_SECRET = "{{ kaniko_docker_config_secret_name }}"
+DEFAULT_CA_CONFIGMAP = "{{ kaniko_ca_configmap_name }}"
+DEFAULT_HAS_CA = {{ 'True' if (_kaniko_ca_cert_stat.stat.exists | default(false)) else 'False' }}
+DEFAULT_TTL = {{ kaniko_job_ttl_seconds_after_finished | int }}
+DEFAULT_BACKOFF = {{ kaniko_job_backoff_limit | int }}
+
+
+def kctl(args, kubeconfig="", stdin_data=None, capture=True):
+    cmd = ["kubectl"]
+    if kubeconfig:
+        cmd += ["--kubeconfig", kubeconfig]
+    cmd += args
+    if capture:
+        return subprocess.check_output(cmd, input=stdin_data, text=True)
+    return subprocess.call(cmd)
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Run a Kaniko container image build Job in Kubernetes and stream its logs."
+    )
+    parser.add_argument("--context", required=True, help="Kaniko build context URL (e.g. git://..., https://..., s3://..., tar://...)")
+    parser.add_argument("--dockerfile", default="Dockerfile", help="Path to Dockerfile within context (default: Dockerfile)")
+    parser.add_argument("--destination", action="append", default=[], help="Target image registry/repo:tag (repeatable)")
+    parser.add_argument("--no-push", action="store_true", help="Build image without pushing to any registry")
+    parser.add_argument("--build-arg", action="append", default=[], help="Docker build-arg KEY=VALUE (repeatable)")
+    parser.add_argument("--target", default="", help="Target build stage in multi-stage Dockerfile")
+    parser.add_argument("--name", default="", help="Custom Kubernetes Job name (auto-generated if omitted)")
+    parser.add_argument("--namespace", default=DEFAULT_NAMESPACE, help=f"Kubernetes namespace (default: {DEFAULT_NAMESPACE})")
+    parser.add_argument("--debug", action="store_true", help="Use Kaniko debug image (includes busybox shell)")
+    parser.add_argument("--no-cache", action="store_true", help="Disable Kaniko /cache PVC layer caching")
+    parser.add_argument("--insecure-registry", action="append", default=[], help="Allow pushing to an HTTP registry (repeatable)")
+    parser.add_argument("--skip-tls-verify", action="store_true", help="Skip TLS verification for registry push/pull")
+    parser.add_argument("--extra-arg", action="append", default=[], help="Additional raw Kaniko CLI flag (repeatable)")
+    parser.add_argument("--kubeconfig", default="", help="Optional kubeconfig path")
+    parser.add_argument("--dry-run", action="store_true", help="Print the generated Job YAML/JSON without applying")
+    args = parser.parse_args()
+
+    if not args.destination and not args.no_push:
+        parser.error("Provide at least one --destination or pass --no-push.")
+
+    raw_name = args.name or f"kaniko-build-{int(time.time())}"
+    job_name = re.sub(r"[^a-z0-9-]+", "-", raw_name.lower()).strip("-")[:63]
+    image = DEFAULT_DEBUG_IMAGE if args.debug else DEFAULT_IMAGE
+    use_cache = DEFAULT_CACHE_ENABLED and not args.no_cache
+
+    kaniko_args = [
+        f"--dockerfile={args.dockerfile}",
+        f"--context={args.context}",
+    ]
+    if args.no_push:
+        kaniko_args.append("--no-push")
+    for dest in args.destination:
+        kaniko_args.append(f"--destination={dest}")
+    for barg in args.build_arg:
+        kaniko_args.append(f"--build-arg={barg}")
+    if args.target:
+        kaniko_args.append(f"--target={args.target}")
+    if use_cache:
+        kaniko_args += [
+            "--cache=true",
+            "--cache-dir=/cache",
+            f"--cache-ttl={DEFAULT_CACHE_TTL}",
+        ]
+    for reg in args.insecure_registry:
+        kaniko_args.append(f"--insecure-registry={reg}")
+    if args.skip_tls_verify:
+        kaniko_args.append("--skip-tls-verify")
+    kaniko_args.extend(args.extra_arg)
+
+    volume_mounts = [
+        {"name": "docker-config", "mountPath": "/kaniko/.docker", "readOnly": True},
+    ]
+    volumes = [
+        {
+            "name": "docker-config",
+            "secret": {
+                "secretName": DEFAULT_DOCKER_SECRET,
+                "items": [{"key": "config.json", "path": "config.json"}],
+            },
+        },
+    ]
+    if use_cache:
+        volume_mounts.append({"name": "kaniko-cache", "mountPath": "/cache"})
+        volumes.append({
+            "name": "kaniko-cache",
+            "persistentVolumeClaim": {"claimName": DEFAULT_CACHE_PVC},
+        })
+    if DEFAULT_HAS_CA:
+        volume_mounts.append({
+            "name": "homelab-ca",
+            "mountPath": "/kaniko/ssl/certs/additional-ca-cert-bundle.crt",
+            "subPath": "ca-certificates.crt",
+            "readOnly": True,
+        })
+        volumes.append({
+            "name": "homelab-ca",
+            "configMap": {"name": DEFAULT_CA_CONFIGMAP},
+        })
+
+    job_obj = {
+        "apiVersion": "batch/v1",
+        "kind": "Job",
+        "metadata": {
+            "name": job_name,
+            "namespace": args.namespace,
+            "labels": {"app.kubernetes.io/name": "kaniko", "homelab.io/job": job_name},
+        },
+        "spec": {
+            "ttlSecondsAfterFinished": DEFAULT_TTL,
+            "backoffLimit": DEFAULT_BACKOFF,
+            "template": {
+                "metadata": {
+                    "labels": {"app.kubernetes.io/name": "kaniko", "homelab.io/job": job_name},
+                },
+                "spec": {
+                    "serviceAccountName": DEFAULT_SA,
+                    "restartPolicy": "Never",
+                    "containers": [
+                        {
+                            "name": "kaniko",
+                            "image": image,
+                            "args": kaniko_args,
+                            "volumeMounts": volume_mounts,
+                        }
+                    ],
+                    "volumes": volumes,
+                },
+            },
+        },
+    }
+
+    if args.dry_run:
+        print(json.dumps(job_obj, indent=2))
+        return 0
+
+    print(f"Creating Kaniko Job '{args.namespace}/{job_name}' ({image})...")
+    kctl(["apply", "-f", "-"], kubeconfig=args.kubeconfig, stdin_data=json.dumps(job_obj))
+
+    # Wait for Pod creation & container start, then stream logs
+    pod_name = ""
+    for _ in range(60):
+        out = kctl(
+            ["-n", args.namespace, "get", "pods", "-l", f"job-name={job_name}", "-o", "jsonpath={.items[0].metadata.name}"],
+            kubeconfig=args.kubeconfig,
+        ).strip()
+        if out:
+            pod_name = out
+            phase = kctl(
+                ["-n", args.namespace, "get", "pod", pod_name, "-o", "jsonpath={.status.phase}"],
+                kubeconfig=args.kubeconfig,
+            ).strip()
+            if phase in ("Running", "Succeeded", "Failed"):
+                break
+        time.sleep(2)
+
+    if pod_name:
+        kctl(["-n", args.namespace, "logs", "-f", pod_name], kubeconfig=args.kubeconfig, capture=False)
+
+    # Check final Job outcome
+    for _ in range(30):
+        jraw = kctl(["-n", args.namespace, "get", "job", job_name, "-o", "json"], kubeconfig=args.kubeconfig)
+        st = json.loads(jraw).get("status") or {}
+        if st.get("succeeded", 0) >= 1:
+            print(f"Kaniko Job '{job_name}' SUCCEEDED.")
+            return 0
+        if st.get("failed", 0) >= 1:
+            print(f"Kaniko Job '{job_name}' FAILED.", file=sys.stderr)
+            return 1
+        time.sleep(2)
+
+    print(f"Kaniko Job '{job_name}' is still running; check with: kubectl -n {args.namespace} describe job/{job_name}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
