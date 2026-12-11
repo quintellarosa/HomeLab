@@ -1,6 +1,6 @@
 ---
-# Split-DNS settings derived from global inventory 'domain' and 'networks' (inventory prevails)
-split_dns_domain: "{{ domain }}"
+# Split-DNS settings derived from global inventory 'domains.internal' and 'networks' (inventory prevails)
+split_dns_domain: "{{ domains.internal }}"
 split_dns_interface: >-
   {{
     bind_to_interface

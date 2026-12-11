@@ -7,7 +7,9 @@ romm_deploy_defaults:
   name: "romm"
   namespace: "romm"
   image: "rommapp/romm:5.4.1"
-  hostname: "romm.{{ domain }}"
+  hostname: "romm.{{ domains.internal }}"
+  expose_to_internet: false
+  external_hostname: "{{ ('romm.' ~ domains.external) if (domains.external | default('') | length > 0) else '' }}"
   timezone: "America/Sao_Paulo"
   postgresql:
     host: "{{ networks[_romm_primary_network].gateway if (networks is defined and (_romm_primary_network in networks)) else '' }}"
@@ -48,10 +50,12 @@ romm_image: "{{ _romm_cfg.image }}"
 romm_manifest_dir: "/etc/kubernetes/romm"
 romm_port: 8080
 
-# Domain, Web UI & TLS settings (follows global inventory 'domain')
-romm_domain: "{{ domain }}"
+# Domain, Web UI & TLS settings (follows global inventory 'domains')
+romm_domain: "{{ domains.internal }}"
 romm_hostname: "{{ _romm_cfg.hostname }}"
-romm_keycloak_hostname: "keycloak.{{ domain }}"
+romm_expose_to_internet: "{{ _romm_cfg.expose_to_internet | bool }}"
+romm_external_hostname: "{{ _romm_cfg.external_hostname }}"
+romm_keycloak_hostname: "keycloak.{{ domains.internal }}"
 romm_ingress_class_name: "cilium"
 romm_cert_manager_issuer: "homelab-ca"
 romm_tls_secret_name: "{{ romm_name }}-tls-secret"

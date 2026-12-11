@@ -8,7 +8,7 @@ _win_dhcp_net_name: >-
   }}
 _win_dhcp_net: "{{ networks[_win_dhcp_net_name] }}"
 
-# DHCP IPv4 scope and options derived from global inventory 'domain' and 'networks'
+# DHCP IPv4 scope and options derived from global inventory 'domains.internal' and 'networks'
 win_dhcp_scope_name: "HomeLab {{ _win_dhcp_net_name }} Network"
 win_dhcp_scope_description: "Managed by Ansible from inventory networks.{{ _win_dhcp_net_name }}"
 win_dhcp_scope_id: "{{ _win_dhcp_net.base }}"
@@ -24,7 +24,7 @@ win_dhcp_router: "{{ _win_dhcp_net.gateway }}"
 win_dhcp_dns_servers:
   - "{{ _win_dhcp_net.dns.primary }}"
 # Option 15: DNS Domain Name
-win_dhcp_dns_domain: "{{ domain }}"
+win_dhcp_dns_domain: "{{ domains.internal }}"
 
 # Allow automatic reboot if installing the DHCP feature requires one
 win_dhcp_reboot: true

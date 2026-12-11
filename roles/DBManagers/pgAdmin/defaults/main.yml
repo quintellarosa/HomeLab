@@ -1,21 +1,47 @@
 ---
 # Object-like role defaults recursively overridden by inventory 'pgadmin' (inventory prevails)
 pgadmin_defaults:
-  # Installation mode: 'desktop' (pgadmin4-desktop), 'web' (pgadmin4-web), or 'both' (pgadmin4)
-  mode: "desktop"
-  # Package state: 'latest' ensures the newest pgAdmin 4 release from the official repo
+  # Installation mode: 'kubernetes' (dpage/pgadmin4 on K8s + Cilium HTTPS Ingress),
+  # 'desktop' (pgadmin4-desktop), 'web' (pgadmin4-web), or 'both' (pgadmin4)
+  mode: "kubernetes"
+  # Package state for host modes ('desktop', 'web', 'both')
   state: "latest"
   repository:
     gpg_key_url: "https://www.pgadmin.org/static/packages_pgadmin_org.pub"
     apt_base_url: "https://ftp.postgresql.org/pub/pgadmin/pgadmin4/apt"
     yum_base_url: "https://ftp.postgresql.org/pub/pgadmin/pgadmin4/yum"
-  # AppArmor profile for NW.js/Chromium runtime on Ubuntu 24.04+ unprivileged userns
+  # AppArmor profile for NW.js/Chromium runtime on Ubuntu 24.04+ unprivileged userns (desktop/both modes)
   apparmor:
     enabled: true
     desktop_binary: "/usr/pgadmin4/runtime/pgAdmin4"
-  # Fallback Python venv directory for SUSE (no official upstream Zypper repository)
+  # Fallback Python venv directory for SUSE host mode
   suse:
     venv_dir: "/opt/pgadmin4"
+  # Kubernetes deployment settings (used when mode == 'kubernetes')
+  kubernetes:
+    name: "pgadmin"
+    namespace: "pgadmin"
+    image: "dpage/pgadmin4:latest"
+    hostname: "pgadmin.{{ domains.internal }}"
+    expose_to_internet: false
+    external_hostname: "{{ ('pgadmin.' ~ domains.external) if (domains.external | default('') | length > 0) else '' }}"
+    port: 8080
+    ingress_class: "cilium"
+    cert_manager_issuer: "homelab-ca"
+    storage:
+      size: "1Gi"
+      storage_class: ""
+    default_email: "admin@{{ domains.internal }}"
+    oidc:
+      enabled: true
+      realm: "homelab"
+      client_id: "pgadmin"
+      display_name: "Keycloak"
+      username_claim: "preferred_username"
+      auto_create_user: true
+    # Optional explicit list of PostgreSQL servers to pre-register; when empty, auto-discovers hosts in 'PostgreSQL' group
+    servers: []
+    configure_local_postgres_access: true
 
 _pgadmin_cfg: >-
   {{
@@ -34,3 +60,44 @@ _pgadmin_package_map:
   both: "pgadmin4"
 
 _pgadmin_package: "{{ _pgadmin_package_map[_pgadmin_cfg.mode | lower] | default('pgadmin4-desktop') }}"
+
+# Kubernetes deployment derived vars (used when pgadmin.mode == 'kubernetes')
+_pgadmin_k8s_name: "{{ _pgadmin_cfg.kubernetes.name }}"
+_pgadmin_k8s_namespace: "{{ _pgadmin_cfg.kubernetes.namespace }}"
+_pgadmin_k8s_image: "{{ _pgadmin_cfg.kubernetes.image }}"
+_pgadmin_k8s_hostname: "{{ _pgadmin_cfg.kubernetes.hostname }}"
+_pgadmin_k8s_expose_to_internet: "{{ _pgadmin_cfg.kubernetes.expose_to_internet | bool }}"
+_pgadmin_k8s_external_hostname: "{{ _pgadmin_cfg.kubernetes.external_hostname }}"
+_pgadmin_k8s_port: "{{ _pgadmin_cfg.kubernetes.port | int }}"
+_pgadmin_k8s_ingress_class: "{{ _pgadmin_cfg.kubernetes.ingress_class }}"
+_pgadmin_k8s_cert_issuer: "{{ _pgadmin_cfg.kubernetes.cert_manager_issuer }}"
+_pgadmin_k8s_tls_secret: "{{ _pgadmin_k8s_name }}-tls-secret"
+_pgadmin_k8s_manifest_dir: "/etc/kubernetes/pgadmin"
+_pgadmin_k8s_pvc_name: "{{ _pgadmin_k8s_name }}-data"
+_pgadmin_k8s_storage_size: "{{ _pgadmin_cfg.kubernetes.storage.size }}"
+_pgadmin_k8s_storage_class: "{{ _pgadmin_cfg.kubernetes.storage.storage_class }}"
+
+_pgadmin_k8s_default_email: "{{ vault_pgadmin_default_email | default(_pgadmin_cfg.kubernetes.default_email, true) }}"
+_pgadmin_k8s_default_password: "{{ vault_pgadmin_default_password | default('') }}"
+
+_pgadmin_k8s_ca_cert_file: "/etc/kubernetes/homelab-root-ca.crt"
+_pgadmin_k8s_ca_secret_name: "{{ _pgadmin_k8s_name }}-ca-bundle"
+
+_pgadmin_k8s_oidc_enabled: "{{ _pgadmin_cfg.kubernetes.oidc.enabled | bool }}"
+_pgadmin_k8s_keycloak_hostname: "keycloak.{{ domains.internal }}"
+_pgadmin_k8s_oidc_realm: "{{ _pgadmin_cfg.kubernetes.oidc.realm }}"
+_pgadmin_k8s_oidc_client_id: "{{ _pgadmin_cfg.kubernetes.oidc.client_id }}"
+_pgadmin_k8s_oidc_client_secret: "{{ vault_pgadmin_oidc_client_secret | default('') }}"
+_pgadmin_k8s_oidc_display_name: "{{ _pgadmin_cfg.kubernetes.oidc.display_name }}"
+_pgadmin_k8s_oidc_username_claim: "{{ _pgadmin_cfg.kubernetes.oidc.username_claim }}"
+_pgadmin_k8s_oidc_auto_create: "{{ _pgadmin_cfg.kubernetes.oidc.auto_create_user | bool }}"
+_pgadmin_k8s_oidc_keycloak_admin_user: "admin"
+_pgadmin_k8s_oidc_keycloak_admin_password: "{{ vault_keycloak_admin_password | default('') }}"
+
+_pgadmin_k8s_pod_network_cidr: "{{ kubernetes_pod_network_cidr | default('10.244.0.0/16') }}"
+_pgadmin_k8s_pg_port: 5432
+_pgadmin_k8s_pg_hba_auth_method: "scram-sha-256"
+_pgadmin_k8s_pg_service_name: "postgresql"
+
+_pgadmin_k8s_kubeconfig: "/etc/kubernetes/admin.conf"
+_pgadmin_k8s_apiserver_manifest: "/etc/kubernetes/manifests/kube-apiserver.yaml"

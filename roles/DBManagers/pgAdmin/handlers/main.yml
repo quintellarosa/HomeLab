@@ -3,3 +3,8 @@
   ansible.builtin.command:
     cmd: apparmor_parser -r /etc/apparmor.d/pgadmin4
   changed_when: true
+
+- name: Reload PostgreSQL configuration for pgAdmin
+  ansible.builtin.service:
+    name: "{{ _pgadmin_k8s_pg_service_name }}"
+    state: reloaded

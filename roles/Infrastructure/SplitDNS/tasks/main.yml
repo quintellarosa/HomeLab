@@ -11,7 +11,7 @@
       - split_dns_domain | default('') | length > 0
       - split_dns_server | default('') | length > 0
       - split_dns_interface | default('') | length > 0
-    fail_msg: "Inventory 'domain', host interface ('bind_to_interface'/'attached_networks'/'create_networks'), and 'networks.<net>.dns.primary' must be defined in inventory.yml."
+    fail_msg: "Inventory 'domains.internal', host interface ('bind_to_interface'/'attached_networks'/'create_networks'), and 'networks.<net>.dns.primary' must be defined in inventory.yml."
 
 # ---------------------------------------------------------------------------
 # 1. Host OS Split-DNS via systemd-resolved (scoped strictly to virtual bridge)

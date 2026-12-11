@@ -4,7 +4,9 @@ headlamp_deploy_defaults:
   name: "headlamp"
   namespace: "headlamp"
   image: "ghcr.io/headlamp-k8s/headlamp:latest"
-  hostname: "headlamp.{{ domain }}"
+  hostname: "headlamp.{{ domains.internal }}"
+  expose_to_internet: false
+  external_hostname: "{{ ('headlamp.' ~ domains.external) if (domains.external | default('') | length > 0) else '' }}"
   oidc:
     enabled: true
     realm: "homelab"
@@ -41,9 +43,11 @@ headlamp_image: "{{ _headlamp_cfg.image }}"
 headlamp_manifest_dir: "/etc/kubernetes/headlamp"
 headlamp_port: 4466
 
-# Web UI & TLS settings (follows global inventory 'domain')
+# Web UI & TLS settings (follows global inventory 'domains')
 headlamp_hostname: "{{ _headlamp_cfg.hostname }}"
-headlamp_keycloak_hostname: "keycloak.{{ domain }}"
+headlamp_expose_to_internet: "{{ _headlamp_cfg.expose_to_internet | bool }}"
+headlamp_external_hostname: "{{ _headlamp_cfg.external_hostname }}"
+headlamp_keycloak_hostname: "keycloak.{{ domains.internal }}"
 headlamp_ingress_class_name: "cilium"
 headlamp_cert_manager_issuer: "homelab-ca"
 headlamp_tls_secret_name: "{{ headlamp_name }}-tls-secret"

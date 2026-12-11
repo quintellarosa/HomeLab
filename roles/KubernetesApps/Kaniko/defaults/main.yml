@@ -3,6 +3,7 @@
 kaniko_deploy_defaults:
   name: "kaniko"
   namespace: "kaniko"
+  expose_to_internet: false
   # Note: Google archived upstream Kaniko; gcr.io/kaniko-project/executor:v1.24.0 remains the latest
   # publicly pullable official release. Override 'image' in inventory if mirroring Chainguard's fork.
   image: "gcr.io/kaniko-project/executor:v1.24.0"
@@ -34,6 +35,7 @@ _kaniko_cfg: >-
 # Kaniko namespace, images, and manifest directory
 kaniko_name: "{{ _kaniko_cfg.name }}"
 kaniko_namespace: "{{ _kaniko_cfg.namespace }}"
+kaniko_expose_to_internet: "{{ _kaniko_cfg.expose_to_internet | bool }}"
 kaniko_image: "{{ _kaniko_cfg.image }}"
 kaniko_debug_image: "{{ _kaniko_cfg.debug_image }}"
 kaniko_warmer_image: "{{ _kaniko_cfg.warmer_image }}"
@@ -67,7 +69,7 @@ kaniko_job_backoff_limit: "{{ _kaniko_cfg.job.backoff_limit | int }}"
 # Workstation helper CLI (/usr/local/bin/kaniko-build) for launching & streaming Kaniko K8s Jobs
 kaniko_install_helper_cli: "{{ _kaniko_cfg.install_helper_cli | bool }}"
 kaniko_helper_cli_path: "/usr/local/bin/kaniko-build"
-kaniko_default_git_host: "gitlab.{{ domain }}"
+kaniko_default_git_host: "gitlab.{{ domains.internal }}"
 
 # Kubernetes control-plane detection paths (kubeadm master)
 kaniko_kubeconfig: "/etc/kubernetes/admin.conf"

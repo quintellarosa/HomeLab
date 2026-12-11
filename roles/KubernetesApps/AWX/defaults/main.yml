@@ -4,7 +4,9 @@ _awx_primary_network: "{{ bind_to_interface | default((attached_networks | defau
 awx_deploy_defaults:
   name: "awx"
   namespace: "awx"
-  hostname: "awx.{{ domain }}"
+  hostname: "awx.{{ domains.internal }}"
+  expose_to_internet: false
+  external_hostname: "{{ ('awx.' ~ domains.external) if (domains.external | default('') | length > 0) else '' }}"
   postgresql:
     host: "{{ networks[_awx_primary_network].gateway if (networks is defined and (_awx_primary_network in networks)) else '' }}"
     port: 5432
@@ -35,8 +37,10 @@ awx_name: "{{ _awx_cfg.name }}"
 awx_namespace: "{{ _awx_cfg.namespace }}"
 awx_manifest_dir: "/etc/kubernetes/awx"
 
-# AWX web UI & TLS settings (follows global inventory 'domain')
+# AWX web UI & TLS settings (follows global inventory 'domains')
 awx_hostname: "{{ _awx_cfg.hostname }}"
+awx_expose_to_internet: "{{ _awx_cfg.expose_to_internet | bool }}"
+awx_external_hostname: "{{ _awx_cfg.external_hostname }}"
 awx_ingress_class_name: "cilium"
 awx_cert_manager_issuer: "homelab-ca"
 awx_tls_secret_name: "{{ awx_name }}-tls-secret"

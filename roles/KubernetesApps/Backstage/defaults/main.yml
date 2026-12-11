@@ -5,7 +5,9 @@ backstage_deploy_defaults:
   name: "backstage"
   namespace: "backstage"
   image: "quay.io/rhdh-community/rhdh:1.9"
-  hostname: "backstage.{{ domain }}"
+  hostname: "backstage.{{ domains.internal }}"
+  expose_to_internet: false
+  external_hostname: "{{ ('backstage.' ~ domains.external) if (domains.external | default('') | length > 0) else '' }}"
   postgresql:
     host: "{{ networks[_backstage_primary_network].gateway if (networks is defined and (_backstage_primary_network in networks)) else '' }}"
     port: 5432
@@ -26,7 +28,7 @@ backstage_deploy_defaults:
     cluster_name: "{{ k8s_cluster | default('local') }}"
     cluster_title: "HomeLab ({{ k8s_cluster | default('local') }})"
     cluster_url: "https://kubernetes.default.svc"
-    dashboard_url: "https://headlamp.{{ domain }}"
+    dashboard_url: "https://headlamp.{{ domains.internal }}"
     dashboard_app: "standard"
     skip_metrics_lookup: true
     catalog_components_enabled: true
@@ -49,11 +51,13 @@ backstage_image: "{{ _backstage_cfg.image }}"
 backstage_manifest_dir: "/etc/kubernetes/backstage"
 backstage_port: 7007
 
-# Branding & Web UI / TLS settings (follows global inventory 'domain')
+# Branding & Web UI / TLS settings (follows global inventory 'domains')
 backstage_app_title: "HomeLab Developer Portal"
 backstage_org_name: "Quintella Rosa HomeLab"
 backstage_hostname: "{{ _backstage_cfg.hostname }}"
-backstage_gitlab_hostname: "gitlab.{{ domain }}"
+backstage_expose_to_internet: "{{ _backstage_cfg.expose_to_internet | bool }}"
+backstage_external_hostname: "{{ _backstage_cfg.external_hostname }}"
+backstage_gitlab_hostname: "gitlab.{{ domains.internal }}"
 backstage_ingress_class_name: "cilium"
 backstage_cert_manager_issuer: "homelab-ca"
 backstage_tls_secret_name: "{{ backstage_name }}-tls-secret"
@@ -93,7 +97,7 @@ backstage_gitlab_client_secret: "{{ vault_backstage_gitlab_client_secret | defau
 backstage_oidc_auth_enabled: "{{ _backstage_cfg.auth.oidc_enabled }}"
 backstage_oidc_keycloak_namespace: "keycloak"
 backstage_oidc_keycloak_secret_name: "keycloak-backstage-oidc"
-backstage_oidc_metadata_url: "https://keycloak.{{ domain }}/realms/homelab/.well-known/openid-configuration"
+backstage_oidc_metadata_url: "https://keycloak.{{ domains.internal }}/realms/homelab/.well-known/openid-configuration"
 backstage_oidc_client_id: "backstage"
 backstage_oidc_client_secret: "{{ vault_backstage_oidc_client_secret | default('') }}"
 

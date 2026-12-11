@@ -1,0 +1,108 @@
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: oauth2-proxy-config
+  namespace: {{ external_gateway_namespace }}
+data:
+  oauth2-proxy.cfg: |
+    http_address = "0.0.0.0:4180"
+    provider = "keycloak-oidc"
+    oidc_issuer_url = "https://{{ external_gateway_oauth2_proxy_keycloak_external_hostname }}/realms/{{ external_gateway_oauth2_proxy_keycloak_realm }}"
+    client_id = "{{ external_gateway_oauth2_proxy_client_id }}"
+    redirect_url = "https://{{ external_gateway_oauth2_proxy_auth_hostname }}/oauth2/callback"
+    email_domains = ["*"]
+    cookie_domains = [".{{ external_gateway_external_domain }}"]
+    whitelist_domains = [".{{ external_gateway_external_domain }}"]
+    cookie_secure = true
+    cookie_httponly = true
+    cookie_samesite = "lax"
+    cookie_refresh = "30m"
+    cookie_expire = "12h"
+    session_cookie_minimal = true
+    skip_provider_button = true
+    reverse_proxy = true
+    set_xauthrequest = true
+    set_authorization_header = false
+    pass_access_token = false
+    upstreams = ["static://202"]
+    scope = "openid email profile"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: oauth2-proxy
+  namespace: {{ external_gateway_namespace }}
+  labels:
+    app.kubernetes.io/name: oauth2-proxy
+spec:
+  replicas: 1
+  revisionHistoryLimit: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: oauth2-proxy
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: oauth2-proxy
+    spec:
+      hostAliases:
+        - ip: "{{ _extgw_resolved_bind_ip }}"
+          hostnames:
+            - "{{ external_gateway_oauth2_proxy_keycloak_external_hostname }}"
+      containers:
+        - name: oauth2-proxy
+          image: {{ external_gateway_oauth2_proxy_image }}
+          imagePullPolicy: IfNotPresent
+          args:
+            - "--config=/etc/oauth2-proxy/oauth2-proxy.cfg"
+          envFrom:
+            - secretRef:
+                name: oauth2-proxy-secrets
+          ports:
+            - name: http
+              containerPort: 4180
+              protocol: TCP
+          volumeMounts:
+            - name: oauth2-proxy-config
+              mountPath: /etc/oauth2-proxy
+              readOnly: true
+          readinessProbe:
+            httpGet:
+              path: /ping
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /ping
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 30
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 256Mi
+      volumes:
+        - name: oauth2-proxy-config
+          configMap:
+            name: oauth2-proxy-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: oauth2-proxy
+  namespace: {{ external_gateway_namespace }}
+  labels:
+    app.kubernetes.io/name: oauth2-proxy
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: oauth2-proxy
+  ports:
+    - name: http
+      port: 4180
+      targetPort: http
+      protocol: TCP

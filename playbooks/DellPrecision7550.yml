@@ -51,9 +51,6 @@
       tags: [Docker, infrastructure]
     - role: PostgreSQL
       tags: [PostgreSQL, db]
-    - role: pgAdmin
-      when: "'pgAdmin' in group_names"
-      tags: [pgAdmin, db]
     - role: Master
       tags: [Master, k8s]
     - role: CNICilium
@@ -68,3 +65,8 @@
       tags: [SplitDNS, infrastructure, k8s]
     - role: Deploys
       tags: [Deploys, k8s_apps]
+    - role: pgAdmin
+      when: "'pgAdmin' in group_names"
+      tags: [pgAdmin, db]
+    - role: ExternalGateway
+      tags: [ExternalGateway, externalgateway, k8s]

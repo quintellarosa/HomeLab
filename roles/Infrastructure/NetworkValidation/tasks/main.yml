@@ -1,15 +1,18 @@
 ---
-- name: Verify global 'domain' and 'networks' inventory variables are defined
+- name: Verify global 'domains' and 'networks' inventory variables are defined
   ansible.builtin.assert:
     that:
-      - domain is defined
-      - domain is string
-      - (domain | trim | length) > 0
+      - domains is defined
+      - domains is mapping
+      - domains.internal is defined
+      - domains.internal is string
+      - (domains.internal | trim | length) > 0
       - networks is defined
       - networks is mapping
       - (networks | length) > 0
     fail_msg: >-
-      Global inventory variables 'domain' and 'networks' (non-empty dict) must be defined under 'all.vars' in inventory.yml.
+      Global inventory variables 'domains' (mapping with non-empty 'internal' and optional 'external')
+      and 'networks' (non-empty dict) must be defined under 'all.vars' in inventory.yml.
 
 - name: Gather network facts if not already gathered
   ansible.builtin.setup:
@@ -20,7 +23,7 @@
     - network_validation_check_host_lan_overlap | bool
     - ansible_facts['default_ipv4'] is not defined
 
-- name: Run IPv4 network math validation against global 'domain' and all 'networks' definitions
+- name: Run IPv4 network math validation against global 'domains' and all 'networks' definitions
   ansible.builtin.command:
     argv:
       - python3
@@ -31,7 +34,7 @@
         import re
         import sys
 
-        domain_val = sys.argv[1]
+        domains_cfg = json.loads(sys.argv[1])
         networks_cfg = json.loads(sys.argv[2])
         opts = json.loads(sys.argv[3])
         errors = []
@@ -39,17 +42,39 @@
         derived = {}
         parsed_nets = []
 
-        # 1. Global domain validation
-        d = (domain_val or "").strip().rstrip(".")
-        labels = d.split(".") if d else []
+        # 1. Global domains validation (internal required, external optional)
         label_re = re.compile(r"^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$")
-        if len(d) > 253 or len(labels) < 2 or not all(label_re.match(lbl) for lbl in labels):
-            errors.append(
-                f"domain '{domain_val}' is not a valid multi-label DNS domain name (e.g. 'quintellarosa.home')."
-            )
-        elif labels[-1].lower() == "local":
+
+        def validate_dns_name(key_name, val, allow_empty=False):
+            if val is None or (isinstance(val, str) and not val.strip()):
+                if not allow_empty:
+                    errors.append(f"domains.{key_name} must be a non-empty multi-label DNS domain name.")
+                return ""
+            if not isinstance(val, str):
+                errors.append(f"domains.{key_name} must be a string (got {type(val).__name__}).")
+                return ""
+            d = val.strip().rstrip(".")
+            labels = d.split(".") if d else []
+            if len(d) > 253 or len(labels) < 2 or not all(label_re.match(lbl) for lbl in labels):
+                errors.append(
+                    f"domains.{key_name} '{val}' is not a valid multi-label DNS domain name (e.g. 'quintellarosa.home')."
+                )
+                return d
+            if labels[-1].lower() == "local":
+                warnings.append(
+                    f"domains.{key_name} '{val}' ends in '.local', which can conflict with Linux mDNS/Avahi."
+                )
+            return d
+
+        internal_dom = validate_dns_name("internal", domains_cfg.get("internal"), allow_empty=False)
+        external_dom = validate_dns_name("external", domains_cfg.get("external"), allow_empty=True)
+        if internal_dom and external_dom and internal_dom.lower() == external_dom.lower():
             warnings.append(
-                f"domain '{domain_val}' ends in '.local', which can conflict with Linux mDNS/Avahi."
+                f"domains.internal and domains.external are identical ('{internal_dom}'); using distinct internal and external domains is recommended for split-horizon DNS."
+            )
+        if external_dom and external_dom.lower().split(".")[-1] in ("home", "local", "internal", "lan", "corp"):
+            warnings.append(
+                f"domains.external '{external_dom}' uses a non-public TLD; public Let's Encrypt certificates require a registered public domain."
             )
 
         min_p = int(opts["min_prefix"])
@@ -275,7 +300,7 @@
                     )
 
         print(json.dumps({"errors": errors, "warnings": warnings, "derived": derived}))
-      - "{{ domain }}"
+      - "{{ domains | to_json }}"
       - "{{ networks | to_json }}"
       - >-
         {{
@@ -307,12 +332,12 @@
   loop: "{{ _network_validation_result.warnings | default([]) }}"
   when: (_network_validation_result.warnings | default([]) | length) > 0
 
-- name: Fail if global 'domain' or 'networks' inventory values fail validation
+- name: Fail if global 'domains' or 'networks' inventory values fail validation
   ansible.builtin.assert:
     that:
       - (_network_validation_result.errors | length) == 0
     fail_msg: |
-      Invalid global 'domain' / 'networks' configuration in inventory.yml. Please fix the following issues:
+      Invalid global 'domains' / 'networks' configuration in inventory.yml. Please fix the following issues:
       {% for err in _network_validation_result.errors %}
         - {{ err }}
       {% endfor %}
@@ -324,5 +349,6 @@
 - name: Report validated HomeLab networks summary
   ansible.builtin.debug:
     msg: >-
-      Validated domain '{{ domain }}' and {{ validated_networks | length }} network(s):
+      Validated domains (internal='{{ domains.internal }}', external='{{ domains.external | default('none', true) }}')
+      and {{ validated_networks | length }} network(s):
       {{ validated_networks | dict2items | map(attribute='key') | list | join(', ') }}.

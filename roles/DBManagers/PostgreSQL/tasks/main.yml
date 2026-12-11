@@ -294,3 +294,71 @@
     enabled: true
     state: started
   when: (not ansible_check_mode) or ((postgresql_service_name ~ '.service') in ansible_facts.services)
+
+- name: Flush handlers before configuring PostgreSQL superuser password
+  ansible.builtin.meta: flush_handlers
+  when:
+    - not ansible_check_mode
+    - (postgresql_postgres_password | default('') | length) > 0
+
+- name: Ensure PostgreSQL superuser password matches Vault
+  ansible.builtin.command:
+    argv:
+      - python3
+      - -c
+      - |
+        import base64, hashlib, hmac, shutil, subprocess, sys
+        port = sys.argv[1]
+        pw = sys.stdin.read()
+        if not pw:
+            print("unchanged")
+            sys.exit(0)
+        runuser = shutil.which("runuser") or "/usr/sbin/runuser"
+        base_cmd = [runuser, "-u", "postgres", "--", "psql", "-p", port]
+        cur = subprocess.check_output(
+            base_cmd + ["-AtX", "-d", "postgres", "-c",
+                        "SELECT COALESCE(rolpassword, '') FROM pg_authid WHERE rolname = 'postgres';"],
+            text=True,
+        ).strip()
+        matched = False
+        if cur.startswith("SCRAM-SHA-256$"):
+            try:
+                rest = cur.split("$", 1)[1]
+                iter_salt, keys = rest.split("$", 1)
+                iters_s, salt_b64 = iter_salt.split(":", 1)
+                stored_b64, _ = keys.split(":", 1)
+                salted = hashlib.pbkdf2_hmac(
+                    "sha256",
+                    pw.encode("utf-8"),
+                    base64.b64decode(salt_b64),
+                    int(iters_s),
+                )
+                client_key = hmac.new(salted, b"Client Key", hashlib.sha256).digest()
+                stored_key = hashlib.sha256(client_key).digest()
+                matched = hmac.compare_digest(
+                    base64.b64encode(stored_key).decode("ascii"),
+                    stored_b64,
+                )
+            except Exception:
+                matched = False
+        if matched:
+            print("unchanged")
+            sys.exit(0)
+        sql = "ALTER ROLE postgres WITH PASSWORD '" + pw.replace("'", "''") + "';\n"
+        subprocess.run(
+            base_cmd + ["-v", "ON_ERROR_STOP=1", "-d", "postgres", "-f", "-"],
+            input=sql,
+            text=True,
+            check=True,
+            stdout=subprocess.DEVNULL,
+        )
+        print("changed")
+      - "{{ postgresql_port }}"
+    stdin: "{{ postgresql_postgres_password }}"
+    stdin_add_newline: false
+  no_log: true
+  register: _postgresql_superuser_pw
+  changed_when: "(_postgresql_superuser_pw.stdout | default('') | trim) == 'changed'"
+  when:
+    - not ansible_check_mode
+    - (postgresql_postgres_password | default('') | length) > 0

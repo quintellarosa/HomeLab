@@ -9,7 +9,7 @@ End-to-end Infrastructure-as-Code automation for rebuilding and operating a pers
 The primary goal of this repository is **catastrophe recovery and repeatability**:
 
 - **Zero-to-ready rebuilds**: If the workstation is reformatted or hardware fails, running the playbooks restores the desktop environment, virtualization layer, networking, databases, Kubernetes cluster, and platform apps consistently without manual steps.
-- **Inventory as the single source of truth**: Environment topology (`domain`, `networks`, `iso_images`, `VirtualMachines`, `KubernetesClusters`, and per-cluster `deploys:`) lives in [`inventory.yml`](inventory.yml). Inventory variables always prevail over role defaults.
+- **Inventory as the single source of truth**: Environment topology (`domains`, `networks`, `iso_images`, `VirtualMachines`, `KubernetesClusters`, and per-cluster `deploys:`) lives in [`inventory.yml`](inventory.yml). Inventory variables always prevail over role defaults.
 - **Cross-distro & host-agnostic roles**: All Linux roles support `Debian`, `RedHat`, and `Suse` OS families using only `ansible.builtin.*` modules (no external Galaxy collection requirements on Linux) and work on both bare-metal workstations and virtual machines.
 - **No hardcoded user assumptions**: Paths and ownership resolve dynamically from the user running Ansible (`target_user`, falling back to `SUDO_USER` / `USER`).
 
@@ -39,7 +39,7 @@ HomeLab/
     ├── Virtualization/        # KVM hypervisor, unattended ISO baking, and VM provisioning
     ├── Infrastructure/        # Network validation, Docker, and Split-DNS
     ├── DBManagers/            # Database engines and database administration tools (PostgreSQL, pgAdmin)
-    ├── Kubernetes/            # K8s control plane, CNI, MetalLB, cert-manager, storage, and dispatcher
+    ├── Kubernetes/            # K8s control plane, CNI, MetalLB, cert-manager, storage, dispatcher & external gateway
     ├── KubernetesApps/        # Cluster workloads dispatched dynamically via cluster deploys:
     └── WindowsServer/         # Windows Server Active Directory, DNS, and DHCP roles
 ```
@@ -76,7 +76,7 @@ ansible-playbook playbooks/RunRole.yml -K --ask-vault-pass -e "target_hosts=Ubun
 
 | Key | Purpose |
 | --- | --- |
-| `domain` | Internal DNS and Active Directory domain name (e.g., `quintellarosa.home`). |
+| `domains` | Internal and external DNS domains (`domains.internal` for LAN/AD/internal Ingress e.g. `quintellarosa.home`; `domains.external` for public internet exposure e.g. `quintellarosa.com`). |
 | `target_user` | Resolves the Linux target user: pass `target_user` in AWX Inventory/Extra Vars (falls back to `ansible_user` from AWX Machine Credential, then local `SUDO_USER` / `USER` on CLI). |
 | `networks` | Multi-network catalog (`lab01`, `lab02`, etc.) defining subnets, gateways, DNS servers, and DHCP/LoadBalancer IP ranges. |
 | `iso_images` | Defines `base_dir` (`/home/{{ target_user }}/ISO`) — the root directory auto-discovered in place by `UnattendedISOImage` and `VM` without needing a manual OS catalog. |
@@ -105,8 +105,13 @@ Precision7550:
     k8s_cluster: "local"
     attached_networks: ["lab01"]
     cni: "cilium"
+    external_gateway:
+      bind_ip: "192.168.15.200"
+      cert_issuer: "letsencrypt-prod"
+      ip_allowlist: []
     deploys:
       AWX:
+        expose_to_internet: false
         postgresql:
           host: "{{ networks.lab01.gateway }}"
           port: 5432
@@ -115,6 +120,9 @@ Precision7550:
           user: "awx"
       ArgoCD: {}
       Crossplane: {}
+      Kaniko: {}
+      Headlamp: {}
+      HubbleUI: {}
       RomM:
         postgresql:
           host: "{{ networks.lab01.gateway }}"
@@ -160,6 +168,10 @@ ansible-vault view vault/vault.yml
 | Backstage | `vault_backstage_pg_password` *(optional OIDC/GitLab/backend secrets auto-sync if omitted)* |
 | Argo CD | `vault_argocd_admin_password` *(optional OIDC secret auto-syncs from Keycloak)* |
 | Headlamp | `vault_headlamp_oidc_client_secret` *(optional — auto-syncs from Keycloak)* |
+| Kaniko | `vault_kaniko_docker_config_json` or `vault_kaniko_registry_host` / `username` / `password` *(optional — for pushing to authenticated registries)* |
+| External Gateway / Let's Encrypt | `vault_letsencrypt_email`, `vault_cloudflare_api_token` *(Cloudflare `Zone:DNS:Edit` token for wildcard `*.domains.external` TLS; optional CrowdSec/oauth2-proxy keys auto-generate if omitted)* |
+| PostgreSQL | `vault_postgresql_postgres_password` *(optional — sets the `postgres` superuser password across all `PostgreSQL` hosts)* |
+| pgAdmin 4 | `vault_pgadmin_default_email`, `vault_pgadmin_default_password`, `vault_pgadmin_oidc_client_secret` *(all optional — auto-generates local password & auto-syncs Keycloak OIDC)* |
 | RomM | `vault_romm_pg_password` *(optional JWT, OIDC, IGDB, ScreenScraper, SteamGridDB, RetroAchievements keys)* |
 
 ---
@@ -173,7 +185,9 @@ Virtual networks are declared centrally under `all.vars.networks` in [`inventory
 ```yaml
 all:
   vars:
-    domain: "quintellarosa.home"
+    domains:
+      internal: "quintellarosa.home"
+      external: "quintellarosa.com"
     networks:
       lab01:
         base: "192.168.1.0"
@@ -414,7 +428,7 @@ Each NIC's IP address is derived automatically from `nics.<nic>.mac_address` and
 | `/16` network | First 2 octets of `base` + last **2** MAC octets (hex → dec) | `172.16.0.0/16` + `56:54:00:00:02:15` → **`172.16.2.21/16`** |
 | `/8` network | First 1 octet of `base` + last **3** MAC octets (hex → dec) | `10.0.0.0/8` + `56:54:00:05:02:15` → **`10.5.2.21/8`** |
 
-- Gateway, netmask/prefix length, primary/secondary DNS, and search `domain` are populated from `networks.<source>` and `all.vars.domain`.
+- Gateway, netmask/prefix length, primary/secondary DNS, and search `domain` are populated from `networks.<source>` and `all.vars.domains.internal`.
 - The `VM` role builds a tiny per-VM **`HOMELABCFG`** seed ISO (`<vm>-netcfg.iso`) containing `homelab-netcfg.json`, `apply-network.sh` (NetworkManager + Netplan), and `apply-network.ps1` (Windows PowerShell) so unattended OS installs apply the static IP and hostname automatically on first boot.
 - On networks where `dhcp.libvirt: true`, the `VM` role also registers static `<host mac='...' ip='...'/>` reservations in libvirt DHCP.
 - PCI passthrough safety checks refuse to attach or format any controller hosting a mounted host filesystem, active swap, LVM/dm holder, or a device already held by another running VM.
@@ -475,7 +489,7 @@ Core host networking, container runtime, and DNS services.
 
 | Role | Description |
 | --- | --- |
-| `NetworkValidation` | Validates global `domain` and every `networks` entry (CIDR math, non-overlapping ranges, no physical LAN or Kubernetes CIDR conflicts) and publishes `validated_networks`. |
+| `NetworkValidation` | Validates global `domains` (`internal` & optional `external`) and every `networks` entry (CIDR math, non-overlapping ranges, no physical LAN or Kubernetes CIDR conflicts) and publishes `validated_networks`. |
 | `Docker` | Installs Docker Engine and configures user group access across Debian, RedHat, and SUSE. |
 | `SplitDNS` | Configures per-link `systemd-resolved` split-DNS on the host and patches Kubernetes CoreDNS to forward `~<domain>` queries to the internal DNS server. |
 
@@ -485,7 +499,7 @@ Database engines and database management clients.
 | Role | Description |
 | --- | --- |
 | `PostgreSQL` | Generic, application-agnostic PostgreSQL installation with dynamic libvirt bridge/NIC binding and systemd startup ordering. |
-| `pgAdmin` | Configures the official pgAdmin 4 APT/RPM repository (or isolated venv on SUSE) and installs the latest pgAdmin 4 (`pgadmin.mode`: `desktop`, `web`, or `both`) using object-like `pgadmin:` inventory overrides, with Ubuntu 24.04+ AppArmor userns support. |
+| `pgAdmin` | Deploys pgAdmin 4 using object-like `pgadmin:` inventory overrides — supports `kubernetes` mode (`dpage/pgadmin4:latest` behind Cilium HTTPS Ingress at `https://pgadmin.<domain>` with `homelab-ca` TLS, persistent PVC, Keycloak OIDC SSO, and pre-registered HomeLab PostgreSQL servers) as well as native host `desktop`, `web`, or `both` packages. |
 
 ### 5. `roles/Kubernetes/`
 Kubernetes control-plane bootstrap and cluster-wide infrastructure primitives.
@@ -495,9 +509,10 @@ Kubernetes control-plane bootstrap and cluster-wide infrastructure primitives.
 | `Master` | Installs `containerd`, `kubelet`, `kubeadm`, and `kubectl`; disables swap; initializes the Kubernetes control plane bound to `bind_to_interface`; and honors `allow_running_pods`. |
 | `CNICilium` | Installs Cilium CLI and deploys Cilium CNI with kube-proxy replacement and Cilium Ingress (automatically skipped when cluster `cni != "cilium"`). |
 | `MetalLB` | Deploys MetalLB in L2 mode with its IP address pool derived from `networks.<net>.dhcp.load_balancers`. |
-| `CertManager` | Deploys `cert-manager`, bootstraps the private `homelab-ca` `ClusterIssuer`, exports `/etc/kubernetes/homelab-root-ca.crt`, and installs the Root CA into host OS and Chrome trust stores. |
+| `CertManager` | Deploys `cert-manager`, bootstraps the private `homelab-ca` `ClusterIssuer` (for `domains.internal`), optionally configures Let's Encrypt Cloudflare DNS-01 `ClusterIssuer`s (`letsencrypt-prod`, `letsencrypt-staging`) for `domains.external`, exports `/etc/kubernetes/homelab-root-ca.crt`, and installs the Root CA into host OS and Chrome trust stores. |
 | `StorageClass` | Installs Rancher `local-path-provisioner` and marks it as the cluster's default `StorageClass`. |
 | `Deploys` | Dynamic workload dispatcher that reads the target cluster's `deploys:` dictionary in `inventory.yml` and runs each declared application role in dependency order. |
+| `ExternalGateway` | Hardened Option 2 internet exposure gateway for apps with `expose_to_internet: true`: Traefik v3 bound strictly to the physical LAN IP on TCP `443` (port `80` stays closed), Let's Encrypt wildcard TLS (`*.domains.external`), CrowdSec IPS + AppSec WAF, rate-limiting, optional global or per-app `ip_allowlist`, and automatic `oauth2-proxy` → Keycloak ForwardAuth for admin apps. |
 
 ### 6. `roles/KubernetesApps/`
 Self-hosted platform applications deployed onto Kubernetes clusters via `deploys:`.
@@ -521,9 +536,146 @@ Windows Server 2025 Domain Controller roles (uses `ansible.windows`, `community.
 
 | Role | Description |
 | --- | --- |
-| `ActiveDirectoryDomainServices` | Installs AD DS, promotes the server into an Active Directory forest/domain matching `all.vars.domain`, and provisions a HomeLab CA-signed LDAPS (`TCP/636`) certificate from `cert-manager` with online NTDS reload. |
+| `ActiveDirectoryDomainServices` | Installs AD DS, promotes the server into an Active Directory forest/domain matching `all.vars.domains.internal`, and provisions a HomeLab CA-signed LDAPS (`TCP/636`) certificate from `cert-manager` with online NTDS reload. |
 | `DNS` | Configures authoritative forward and reverse DNS zones, upstream forwarders (`networks.<net>.dns.secondary`), and the wildcard ingress A record (`*.<domain>` → `load_balancers.start`). |
 | `DHCP` | Installs and authorizes the Windows DHCP Server role and configures the IPv4 scope, lease pool (`dhcp.pool`), default gateway, DNS server, and domain suffix from `networks`. |
+
+---
+
+## Building Container Images with Kaniko (`kaniko-build`)
+
+The `Kaniko` role provisions a daemonless in-cluster image build environment in the `kaniko` namespace (`kaniko-builder` ServiceAccount/RBAC, a `20Gi` persistent layer-cache PVC at `/cache`, a `kaniko-ca-bundle` ConfigMap trusting `homelab-ca` for internal HTTPS Git/registries, a `kaniko-docker-config` registry credentials Secret, and the `/usr/local/bin/kaniko-build` CLI helper).
+
+### Optional `inventory.yml` Overrides
+
+```yaml
+deploys:
+  Kaniko:
+    # Override defaults as needed (all fields optional; {} uses defaults)
+    image: "gcr.io/kaniko-project/executor:v1.24.0"
+    cache:
+      enabled: true
+      size: "20Gi"
+      ttl: "168h"
+      warm_images: []   # e.g. ["alpine:3.21", "python:3.13-slim"]
+```
+
+### Deploy & Usage Examples
+
+```bash
+# Deploy Kaniko onto Precision7550
+ansible-playbook playbooks/RunRole.yml -K --ask-vault-pass \
+  -e "target_hosts=DellPrecision7550" \
+  -e "target_roles=Kaniko"
+
+# Dry-run a Job manifest (inspect generated Kubernetes Job JSON without applying)
+kaniko-build --context https://gitlab.quintellarosa.home/group/app.git --no-push --dry-run
+
+# Build an image from GitLab without pushing (test Dockerfile + layer caching)
+kaniko-build --context https://gitlab.quintellarosa.home/group/app.git --no-push
+
+# Build and push to a container registry
+kaniko-build --context https://gitlab.quintellarosa.home/group/app.git \
+  --destination registry.example.com/app:v1.0
+```
+
+---
+
+## Exposing Kubernetes Applications to the Internet (`ExternalGateway`)
+
+Internal HomeLab services remain strictly bound to `*.{{ domains.internal }}` (`*.quintellarosa.home`) via Cilium Ingress and the private `homelab-ca` CA. Selective external internet exposure over `*.{{ domains.external }}` (`*.quintellarosa.com`) is handled by the **`ExternalGateway`** role alongside **`CertManager`**'s Let's Encrypt Cloudflare DNS-01 issuers.
+
+### Defense-in-Depth Architecture
+
+- **Port 443 only (`192.168.15.200:443`)**: Traefik v3 runs with `hostNetwork: true` and `dnsPolicy: ClusterFirstWithHostNet`, binding strictly to the host's physical LAN IP (`external_gateway.bind_ip`) on TCP `443` (port `80` stays closed, and `sniStrict: true` drops bare-IP scanners at the TLS handshake). Real external client IPs are preserved without SNAT.
+- **Wildcard Let's Encrypt TLS (`*.quintellarosa.com`)**: Issued automatically by `cert-manager` via Cloudflare DNS-01 (`ClusterIssuer/letsencrypt-prod`), keeping individual app hostnames out of public Certificate Transparency logs.
+- **CrowdSec IPS + AppSec WAF**: Tails Traefik's JSON access logs and enforces real-time IP bans and HTTP/CVE virtual patching via `crowdsec-bouncer-traefik-plugin`.
+- **Automatic `oauth2-proxy` ForwardAuth (Keycloak SSO)**:
+  - Admin/internal apps (`AWX`, `GitLab`, `Backstage`, `ArgoCD`, `Headlamp`, `HubbleUI`, `pgAdmin`) default to `require_edge_auth: true` — Traefik gates every request behind `oauth2-proxy` → `https://keycloak.<domains.external>` before traffic reaches the backend pod.
+  - When `Keycloak` is exposed externally, `/admin` is blocked on the external route by default (`keycloak_block_external_admin: true`), exposing only `/realms/`, `/resources/`, and `/js/`.
+  - Apps with their own multi-user public login (e.g., `RomM`) default to `require_edge_auth: false` so friends can log in with RomM accounts without needing Active Directory / Keycloak accounts.
+- **Optional IP Allowlisting**: Leave `external_gateway.ip_allowlist: []` to allow access from anywhere, or add CIDRs globally (`external_gateway.ip_allowlist`) or per app (`external_ip_allowlist`).
+
+### One-Time External Setup
+
+1. **Cloudflare DNS (DNS-only / gray cloud)**:
+   - Host `quintellarosa.com` DNS in Cloudflare and create two **DNS-only (Proxy OFF)** `A` records pointing to your fixed public IP: `@` (`quintellarosa.com`) and `*` (`*.quintellarosa.com`).
+   - Create a Cloudflare **Custom API Token** with **`Zone` → `Read`** and **`DNS` → `Edit`** scoped to `quintellarosa.com` (set expiration to **No expiration**; optionally restrict **Client IP address filtering** to `<your-public-ip>/32`).
+2. **Router Port-Forwarding**:
+   - Forward **TCP `443`** → **`192.168.15.200:443`** (leave port `80` closed).
+3. **Add secrets to `vault/vault.yml`**:
+   ```bash
+   ansible-vault edit vault/vault.yml
+   ```
+   ```yaml
+   vault_letsencrypt_email: "you@quintellarosa.com"
+   vault_cloudflare_api_token: "<your-cloudflare-api-token>"
+   ```
+4. **Provision Let's Encrypt issuers and `ExternalGateway`**:
+   ```bash
+   ansible-playbook playbooks/DellPrecision7550.yml -K --ask-vault-pass --tags "CertManager,ExternalGateway"
+   ```
+
+---
+
+### Tutorial: Exposing a Kubernetes App (Example: AWX)
+
+Every Kubernetes workload in [`inventory.yml`](inventory.yml) has an `expose_to_internet` flag (default `false`). Here is how to publish **AWX** at `https://awx.quintellarosa.com`:
+
+#### Step 1: Enable `expose_to_internet` in `inventory.yml`
+Because `AWX` is a protected admin app (`require_edge_auth: true` by default), `ExternalGateway` enforces Keycloak ForwardAuth (`oauth2-proxy`), which requires `Keycloak` to also be exposed externally. Edit [`inventory.yml`](inventory.yml):
+
+```yaml
+deploys:
+  AWX:
+    expose_to_internet: true
+    # Optional overrides:
+    # external_ip_allowlist: ["200.x.y.z/32"]   # restrict AWX to specific IP(s) only
+    # require_edge_auth: true                   # default for admin apps
+    postgresql:
+      host: "{{ networks.lab01.gateway }}"
+      port: 5432
+      sslmode: "prefer"
+      database: "awx"
+      user: "awx"
+
+  Keycloak:
+    expose_to_internet: true                    # required once for oauth2-proxy edge SSO
+    postgresql:
+      host: "{{ networks.lab01.gateway }}"
+      port: 5432
+      sslmode: "prefer"
+      database: "keycloak"
+      user: "keycloak"
+```
+
+> **Tip:** Before exposing `Keycloak` to the internet, enable **mandatory TOTP/WebAuthn MFA** in Keycloak's `homelab` realm (`Authentication → Required Actions → Configure OTP`, set as Default Action) from your local LAN (`https://keycloak.quintellarosa.home/admin`).
+
+#### Step 2: Apply the Configuration
+The **first time** you toggle `Keycloak.expose_to_internet: true`, run both `Deploys` (so Keycloak switches to dual-domain mode) and `ExternalGateway`:
+
+```bash
+ansible-playbook playbooks/DellPrecision7550.yml -K --ask-vault-pass --tags "Deploys,ExternalGateway"
+```
+
+Once `Keycloak` is already exposed (or when exposing a standalone app like `RomM` where `require_edge_auth: false`), flipping `expose_to_internet: true` on **any other app** (`ArgoCD`, `Headlamp`, `HubbleUI`, `pgAdmin`, `Backstage`, `GitLab`) only requires re-running `ExternalGateway` (~5–10 seconds):
+
+```bash
+ansible-playbook playbooks/DellPrecision7550.yml -K --ask-vault-pass --tags "ExternalGateway"
+```
+
+#### Step 3: Access & Verify
+1. Open **`https://awx.quintellarosa.com`** from any external browser.
+2. Traefik checks IP allowlist + CrowdSec + rate limits, then redirects unauthenticated browsers through `https://auth.quintellarosa.com` (`oauth2-proxy`) → **`https://keycloak.quintellarosa.com`** (with MFA) → back to AWX.
+3. Because the `oauth2-proxy` session cookie covers `.quintellarosa.com`, signing in once unlocks every other exposed protected app in the same browser session.
+
+#### Step 4: Unexposing an App (or Restricting IPs)
+- **Remove internet access immediately:** set `expose_to_internet: false` on `AWX` in [`inventory.yml`](inventory.yml) and run `--tags "ExternalGateway"`. If all apps are set to `false`, Traefik and `oauth2-proxy` automatically scale down to `0` replicas.
+- **Inspect CrowdSec live metrics and active bans:**
+  ```bash
+  kubectl -n external-gateway exec deploy/crowdsec -- cscli metrics
+  kubectl -n external-gateway exec deploy/crowdsec -- cscli decisions list
+  ```
 
 ---
 

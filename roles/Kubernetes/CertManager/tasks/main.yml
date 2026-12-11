@@ -307,6 +307,101 @@
             or ((_cert_manager_nss_existing.stdout | trim) != (_cert_manager_ca_pem | trim))
           changed_when: true
 
+    # Public Let's Encrypt ACME DNS-01 (Cloudflare) ClusterIssuers for domains.external
+    - name: Skip Let's Encrypt Cloudflare ClusterIssuers when credentials or external domain are unset
+      ansible.builtin.debug:
+        msg: >-
+          Skipping Let's Encrypt Cloudflare DNS-01 ClusterIssuers: set domains.external in inventory.yml and
+          vault_cloudflare_api_token + vault_letsencrypt_email in vault/vault.yml to enable public wildcard certificates.
+      when: >-
+        not (cert_manager_letsencrypt_enabled | bool)
+        or (cert_manager_external_domain | default('') | trim | length == 0)
+        or (cert_manager_cloudflare_api_token | default('') | trim | length == 0)
+        or (cert_manager_letsencrypt_email | default('') | trim | length == 0)
+
+    - name: Configure Let's Encrypt Cloudflare DNS-01 ClusterIssuers
+      when:
+        - cert_manager_letsencrypt_enabled | bool
+        - (cert_manager_external_domain | default('') | trim | length) > 0
+        - (cert_manager_cloudflare_api_token | default('') | trim | length) > 0
+        - (cert_manager_letsencrypt_email | default('') | trim | length) > 0
+      block:
+        - name: Ensure Cloudflare DNS API token Secret exists in cert-manager namespace
+          ansible.builtin.command:
+            argv:
+              - python3
+              - -c
+              - |
+                import base64, json, subprocess, sys
+                kubeconfig, ns, name = sys.argv[1:4]
+                token = sys.stdin.read().strip()
+                existing = ""
+                res = subprocess.run(
+                    ["kubectl", "--kubeconfig", kubeconfig, "-n", ns, "get", "secret", name, "-o", "json"],
+                    capture_output=True, text=True
+                )
+                if res.returncode == 0:
+                    data = json.loads(res.stdout).get("data") or {}
+                    if "api-token" in data:
+                        existing = base64.b64decode(data["api-token"]).decode("utf-8")
+                if existing == token:
+                    print("unchanged")
+                    sys.exit(0)
+                secret_obj = {
+                    "apiVersion": "v1",
+                    "kind": "Secret",
+                    "metadata": {"name": name, "namespace": ns},
+                    "type": "Opaque",
+                    "stringData": {"api-token": token},
+                }
+                out = subprocess.check_output(
+                    ["kubectl", "--kubeconfig", kubeconfig, "apply", "-f", "-"],
+                    input=json.dumps(secret_obj),
+                    text=True,
+                ).strip()
+                print(out)
+              - "{{ cert_manager_kubeconfig }}"
+              - "{{ cert_manager_namespace }}"
+              - "{{ cert_manager_cloudflare_secret_name }}"
+            stdin: "{{ cert_manager_cloudflare_api_token }}"
+            stdin_add_newline: false
+          no_log: true
+          when: not ansible_check_mode
+          register: _cert_manager_cf_secret_apply
+          changed_when: >-
+            ('created' in (_cert_manager_cf_secret_apply.stdout | default('')))
+            or ('configured' in (_cert_manager_cf_secret_apply.stdout | default('')))
+
+        - name: Render Let's Encrypt Cloudflare ClusterIssuer manifest
+          ansible.builtin.template:
+            src: letsencrypt-cloudflare.yaml.j2
+            dest: "{{ cert_manager_letsencrypt_config_file }}"
+            owner: root
+            group: root
+            mode: "0644"
+
+        - name: Apply Let's Encrypt Cloudflare ClusterIssuers (staging and prod)
+          ansible.builtin.command:
+            cmd: >-
+              kubectl --kubeconfig {{ cert_manager_kubeconfig }}
+              apply -f {{ cert_manager_letsencrypt_config_file }}
+          when: not ansible_check_mode
+          register: _cert_manager_le_apply
+          changed_when: >-
+            ('created' in _cert_manager_le_apply.stdout)
+            or ('configured' in _cert_manager_le_apply.stdout)
+
+        - name: Wait for Let's Encrypt ClusterIssuers to become Ready
+          ansible.builtin.command:
+            cmd: >-
+              kubectl --kubeconfig {{ cert_manager_kubeconfig }}
+              wait --for=condition=Ready clusterissuer/{{ item }} --timeout=120s
+          loop:
+            - "{{ cert_manager_letsencrypt_staging_issuer_name }}"
+            - "{{ cert_manager_letsencrypt_prod_issuer_name }}"
+          when: not ansible_check_mode
+          changed_when: false
+
     - name: Report CertManager setup summary
       ansible.builtin.debug:
         msg: >-
@@ -314,4 +409,9 @@
           ({{ cert_manager_ca_common_name }}). Annotate Ingresses for *.{{ cert_manager_domain }} with
           'cert-manager.io/cluster-issuer: {{ cert_manager_ca_issuer_name }}'.
           Root CA exported to {{ cert_manager_ca_cert_file }} and trusted in the OS and Google Chrome NSS stores.
-      when: (_cert_manager_manifest_apply is changed) or (_cert_manager_ca_apply is changed)
+          Let's Encrypt Cloudflare DNS-01 ClusterIssuers ('{{ cert_manager_letsencrypt_prod_issuer_name }}', '{{ cert_manager_letsencrypt_staging_issuer_name }}')
+          configured={{ (_cert_manager_le_apply is defined and not (_cert_manager_le_apply is skipped)) | bool }}.
+      when: >-
+        (_cert_manager_manifest_apply is changed)
+        or (_cert_manager_ca_apply is changed)
+        or ((_cert_manager_le_apply is defined) and (_cert_manager_le_apply is changed))

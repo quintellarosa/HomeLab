@@ -5,7 +5,9 @@ keycloak_deploy_defaults:
   name: "keycloak"
   namespace: "keycloak"
   image: "quay.io/keycloak/keycloak:26.8.2"
-  hostname: "keycloak.{{ domain }}"
+  hostname: "keycloak.{{ domains.internal }}"
+  expose_to_internet: false
+  external_hostname: "{{ ('keycloak.' ~ domains.external) if (domains.external | default('') | length > 0) else '' }}"
   realm:
     name: "homelab"
     display_name: "Quintella Rosa HomeLab"
@@ -19,8 +21,8 @@ keycloak_deploy_defaults:
     enabled: true
     name: "homelab-active-directory"
     url: "ldaps://{{ networks[_keycloak_primary_network].dns.primary if (networks is defined and (_keycloak_primary_network in networks)) else '' }}:636"
-    base_dn: "{{ 'DC=' ~ (domain.split('.') | join(',DC=')) }}"
-    bind_dn: "Administrator@{{ domain }}"
+    base_dn: "{{ 'DC=' ~ (domains.internal.split('.') | join(',DC=')) }}"
+    bind_dn: "Administrator@{{ domains.internal }}"
 
 _keycloak_cfg: >-
   {{
@@ -39,8 +41,10 @@ keycloak_namespace: "{{ _keycloak_cfg.namespace }}"
 keycloak_image: "{{ _keycloak_cfg.image }}"
 keycloak_manifest_dir: "/etc/kubernetes/keycloak"
 
-# Web UI & TLS settings (follows global inventory 'domain')
+# Web UI & TLS settings (follows global inventory 'domains')
 keycloak_hostname: "{{ _keycloak_cfg.hostname }}"
+keycloak_expose_to_internet: "{{ _keycloak_cfg.expose_to_internet | bool }}"
+keycloak_external_hostname: "{{ _keycloak_cfg.external_hostname }}"
 keycloak_ingress_class_name: "cilium"
 keycloak_cert_manager_issuer: "homelab-ca"
 keycloak_tls_secret_name: "{{ keycloak_name }}-tls-secret"
@@ -84,7 +88,7 @@ keycloak_ad_bind_password: "{{ vault_keycloak_ad_bind_password | default('') }}"
 # Auto-provision confidential OIDC client for Backstage inside the HomeLab realm
 keycloak_backstage_client_enabled: true
 keycloak_backstage_client_id: "backstage"
-keycloak_backstage_hostname: "backstage.{{ domain }}"
+keycloak_backstage_hostname: "backstage.{{ domains.internal }}"
 keycloak_backstage_client_secret: "{{ vault_backstage_oidc_client_secret | default('') }}"
 keycloak_backstage_oidc_secret_name: "keycloak-backstage-oidc"
 
