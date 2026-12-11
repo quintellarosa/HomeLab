@@ -3,7 +3,9 @@
 argocd_deploy_defaults:
   version: "v3.6.3"
   namespace: "argocd"
-  hostname: "argocd.{{ domain }}"
+  hostname: "argocd.{{ domains.internal }}"
+  expose_to_internet: false
+  external_hostname: "{{ ('argocd.' ~ domains.external) if (domains.external | default('') | length > 0) else '' }}"
   oidc:
     enabled: true
     realm: "homelab"
@@ -36,10 +38,12 @@ argocd_manifest_file: "{{ argocd_manifest_dir }}/install-{{ argocd_version }}.ya
 argocd_install_cli: true
 argocd_cli_bin_path: "/usr/local/bin/argocd"
 
-# Web UI / CLI & TLS settings (follows global inventory 'domain')
+# Web UI / CLI & TLS settings (follows global inventory 'domains')
 argocd_hostname: "{{ _argocd_cfg.hostname }}"
-argocd_gitlab_hostname: "gitlab.{{ domain }}"
-argocd_keycloak_hostname: "keycloak.{{ domain }}"
+argocd_expose_to_internet: "{{ _argocd_cfg.expose_to_internet | bool }}"
+argocd_external_hostname: "{{ _argocd_cfg.external_hostname }}"
+argocd_gitlab_hostname: "gitlab.{{ domains.internal }}"
+argocd_keycloak_hostname: "keycloak.{{ domains.internal }}"
 argocd_ingress_class_name: "cilium"
 argocd_cert_manager_issuer: "homelab-ca"
 argocd_tls_secret_name: "argocd-tls-secret"

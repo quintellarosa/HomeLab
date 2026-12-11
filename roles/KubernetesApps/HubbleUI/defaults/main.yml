@@ -3,7 +3,9 @@
 hubble_ui_deploy_defaults:
   name: "hubble-ui"
   namespace: "kube-system"
-  hostname: "hubble.{{ domain }}"
+  hostname: "hubble.{{ domains.internal }}"
+  expose_to_internet: false
+  external_hostname: "{{ ('hubble.' ~ domains.external) if (domains.external | default('') | length > 0) else '' }}"
   service_name: "hubble-ui"
   service_port: 80
 
@@ -22,12 +24,14 @@ _hubble_ui_cfg: >-
 hubble_ui_name: "{{ _hubble_ui_cfg.name }}"
 hubble_ui_namespace: "{{ _hubble_ui_cfg.namespace }}"
 hubble_ui_hostname: "{{ _hubble_ui_cfg.hostname }}"
+hubble_ui_expose_to_internet: "{{ _hubble_ui_cfg.expose_to_internet | bool }}"
+hubble_ui_external_hostname: "{{ _hubble_ui_cfg.external_hostname }}"
 hubble_ui_service_name: "{{ _hubble_ui_cfg.service_name }}"
 hubble_ui_service_port: "{{ _hubble_ui_cfg.service_port }}"
 hubble_ui_manifest_dir: "/etc/kubernetes/hubble-ui"
 hubble_ui_cilium_cli: "/usr/local/bin/cilium"
 
-# Ingress & TLS settings (follows global inventory 'domain')
+# Ingress & TLS settings (follows global inventory 'domains')
 hubble_ui_ingress_class_name: "cilium"
 hubble_ui_cert_manager_issuer: "homelab-ca"
 hubble_ui_tls_secret_name: "{{ hubble_ui_name }}-tls-secret"

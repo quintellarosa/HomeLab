@@ -1,0 +1,217 @@
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ _pgadmin_k8s_pvc_name }}
+  namespace: {{ _pgadmin_k8s_namespace }}
+  labels:
+    app.kubernetes.io/name: {{ _pgadmin_k8s_name }}
+spec:
+  accessModes:
+    - ReadWriteOnce
+{% if _pgadmin_k8s_storage_class | default('') | length > 0 %}
+  storageClassName: {{ _pgadmin_k8s_storage_class }}
+{% endif %}
+  resources:
+    requests:
+      storage: {{ _pgadmin_k8s_storage_size }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ _pgadmin_k8s_name }}-config
+  namespace: {{ _pgadmin_k8s_namespace }}
+data:
+  config_local.py: |
+    import os
+
+    # Trust Cilium Envoy TLS termination headers (X-Forwarded-Proto / Host / For)
+    PROXY_X_FOR_COUNT = 1
+    PROXY_X_PROTO_COUNT = 1
+    PROXY_X_HOST_COUNT = 1
+    PROXY_X_PORT_COUNT = 0
+    PROXY_X_PREFIX_COUNT = 0
+
+    ENHANCED_COOKIE_PROTECTION = False
+{% if _pgadmin_k8s_oidc_active | default(false) | bool %}
+
+    AUTHENTICATION_SOURCES = ['oauth2', 'internal']
+    OAUTH2_AUTO_CREATE_USER = {{ 'True' if (_pgadmin_k8s_oidc_auto_create | bool) else 'False' }}
+    OAUTH2_CONFIG = [
+        {
+            'OAUTH2_NAME': 'keycloak',
+            'OAUTH2_DISPLAY_NAME': '{{ _pgadmin_k8s_oidc_display_name }}',
+            'OAUTH2_CLIENT_ID': '{{ _pgadmin_k8s_oidc_client_id }}',
+            'OAUTH2_CLIENT_SECRET': os.environ.get('PGADMIN_OIDC_CLIENT_SECRET', ''),
+            'OAUTH2_SERVER_METADATA_URL': 'https://{{ _pgadmin_k8s_keycloak_hostname }}/realms/{{ _pgadmin_k8s_oidc_realm }}/.well-known/openid-configuration',
+            'OAUTH2_SCOPE': 'openid email profile',
+            'OAUTH2_USERNAME_CLAIM': '{{ _pgadmin_k8s_oidc_username_claim }}',
+            'OAUTH2_ICON': 'fa-key',
+            'OAUTH2_BUTTON_COLOR': '#3253a8',
+            'OAUTH2_SSL_CERT_VERIFICATION': True,
+            'OAUTH2_LOGOUT_URL': 'https://{{ _pgadmin_k8s_keycloak_hostname }}/realms/{{ _pgadmin_k8s_oidc_realm }}/protocol/openid-connect/logout?post_logout_redirect_uri={redirect_uri}&id_token_hint={id_token}',
+        }
+    ]
+{% endif %}
+  servers.json: |
+    {{ _pgadmin_k8s_servers_json | indent(4) }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ _pgadmin_k8s_name }}
+  namespace: {{ _pgadmin_k8s_namespace }}
+  labels:
+    app.kubernetes.io/name: {{ _pgadmin_k8s_name }}
+spec:
+  replicas: 1
+  revisionHistoryLimit: 2
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ _pgadmin_k8s_name }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: {{ _pgadmin_k8s_name }}
+    spec:
+      securityContext:
+        fsGroup: 5050
+      initContainers:
+        - name: fix-permissions
+          image: {{ _pgadmin_k8s_image }}
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            runAsUser: 0
+          command:
+            - /bin/sh
+            - -c
+            - "chown -R 5050:5050 /var/lib/pgadmin"
+          volumeMounts:
+            - name: pgadmin-data
+              mountPath: /var/lib/pgadmin
+      containers:
+        - name: pgadmin
+          image: {{ _pgadmin_k8s_image }}
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: {{ _pgadmin_k8s_port }}
+              protocol: TCP
+          envFrom:
+            - secretRef:
+                name: {{ _pgadmin_k8s_name }}-secrets
+          env:
+            - name: PGADMIN_LISTEN_PORT
+              value: "{{ _pgadmin_k8s_port }}"
+            - name: PGADMIN_CONFIG_CONSOLE_LOG_LEVEL
+              value: "20"
+            - name: PGADMIN_SERVER_JSON_FILE
+              value: "/pgadmin4/servers.json"
+            - name: PGADMIN_REPLACE_SERVERS_ON_STARTUP
+              value: "True"
+{% if _pgadmin_k8s_ca_bundle_created | default(false) | bool %}
+            - name: REQUESTS_CA_BUNDLE
+              value: "/etc/pgadmin-ca/ca-certificates.crt"
+            - name: SSL_CERT_FILE
+              value: "/etc/pgadmin-ca/ca-certificates.crt"
+{% endif %}
+          volumeMounts:
+            - name: pgadmin-data
+              mountPath: /var/lib/pgadmin
+            - name: pgadmin-config
+              mountPath: /pgadmin4/config_local.py
+              subPath: config_local.py
+              readOnly: true
+            - name: pgadmin-config
+              mountPath: /pgadmin4/servers.json
+              subPath: servers.json
+              readOnly: true
+{% if _pgadmin_k8s_ca_bundle_created | default(false) | bool %}
+            - name: pgadmin-ca-bundle
+              mountPath: /etc/pgadmin-ca
+              readOnly: true
+{% endif %}
+          startupProbe:
+            httpGet:
+              path: /misc/ping
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 36
+          readinessProbe:
+            httpGet:
+              path: /misc/ping
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
+          livenessProbe:
+            httpGet:
+              path: /misc/ping
+              port: http
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 6
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              memory: 1Gi
+      volumes:
+        - name: pgadmin-data
+          persistentVolumeClaim:
+            claimName: {{ _pgadmin_k8s_pvc_name }}
+        - name: pgadmin-config
+          configMap:
+            name: {{ _pgadmin_k8s_name }}-config
+{% if _pgadmin_k8s_ca_bundle_created | default(false) | bool %}
+        - name: pgadmin-ca-bundle
+          secret:
+            secretName: {{ _pgadmin_k8s_ca_secret_name }}
+{% endif %}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ _pgadmin_k8s_name }}
+  namespace: {{ _pgadmin_k8s_namespace }}
+  labels:
+    app.kubernetes.io/name: {{ _pgadmin_k8s_name }}
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: {{ _pgadmin_k8s_name }}
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+      protocol: TCP
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ _pgadmin_k8s_name }}-ingress
+  namespace: {{ _pgadmin_k8s_namespace }}
+  annotations:
+    cert-manager.io/cluster-issuer: {{ _pgadmin_k8s_cert_issuer }}
+spec:
+  ingressClassName: {{ _pgadmin_k8s_ingress_class }}
+  tls:
+    - hosts:
+        - {{ _pgadmin_k8s_hostname }}
+      secretName: {{ _pgadmin_k8s_tls_secret }}
+  rules:
+    - host: {{ _pgadmin_k8s_hostname }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ _pgadmin_k8s_name }}
+                port:
+                  number: 80

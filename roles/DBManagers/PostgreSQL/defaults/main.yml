@@ -15,6 +15,8 @@ postgresql_port: 5432
 postgresql_hba_auth_method: scram-sha-256
 postgresql_service_name: postgresql
 postgresql_configure_firewall: true
+# Optional: set the 'postgres' superuser password from Ansible Vault (leave empty to keep peer-only auth)
+postgresql_postgres_password: "{{ vault_postgresql_postgres_password | default('') }}"
 
 postgresql_packages_by_family:
   Debian:

@@ -1,0 +1,285 @@
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: traefik-config
+  namespace: {{ external_gateway_namespace }}
+data:
+  traefik.yml: |
+    global:
+      checkNewVersion: false
+      sendAnonymousUsage: false
+    log:
+      level: INFO
+    accessLog:
+      filePath: "/var/log/traefik/access.log"
+      format: json
+      bufferingSize: 0
+      fields:
+        defaultMode: keep
+        headers:
+          defaultMode: drop
+          names:
+            User-Agent: keep
+            Referer: keep
+            X-Forwarded-For: keep
+    entryPoints:
+      websecure:
+        address: "{{ _extgw_resolved_bind_ip }}:{{ external_gateway_https_port }}"
+        http:
+          tls: {}
+      traefik:
+        address: "127.0.0.1:{{ external_gateway_traefik_ping_port }}"
+    ping:
+      entryPoint: traefik
+    providers:
+      file:
+        directory: "/etc/traefik/dynamic"
+        watch: false
+{% if external_gateway_crowdsec_enabled | bool %}
+    experimental:
+      plugins:
+        bouncer:
+          moduleName: "github.com/maxlerebourg/crowdsec-bouncer-traefik-plugin"
+          version: "{{ external_gateway_traefik_crowdsec_plugin_version }}"
+{% endif %}
+  routes.yml: |
+    tls:
+      certificates:
+        - certFile: /etc/traefik/certs/tls.crt
+          keyFile: /etc/traefik/certs/tls.key
+      stores:
+        default:
+          defaultCertificate:
+            certFile: /etc/traefik/certs/tls.crt
+            keyFile: /etc/traefik/certs/tls.key
+      options:
+        default:
+          minVersion: VersionTLS12
+          sniStrict: true
+    http:
+      middlewares:
+        security-headers:
+          headers:
+            stsSeconds: 31536000
+            stsIncludeSubdomains: true
+            stsPreload: false
+            contentTypeNosniff: true
+            referrerPolicy: "strict-origin-when-cross-origin"
+            customFrameOptionsValue: "SAMEORIGIN"
+            customResponseHeaders:
+              Server: ""
+              X-Powered-By: ""
+            customRequestHeaders:
+              X-Forwarded-Proto: "https"
+        rate-limit:
+          rateLimit:
+            average: {{ external_gateway_rate_limit_average }}
+            burst: {{ external_gateway_rate_limit_burst }}
+            period: "{{ external_gateway_rate_limit_period }}"
+{% if external_gateway_crowdsec_enabled | bool %}
+        crowdsec-bouncer:
+          plugin:
+            bouncer:
+              enabled: true
+              logLevel: INFO
+              crowdsecMode: "stream"
+              crowdsecLapiScheme: "http"
+              crowdsecLapiHost: "crowdsec.{{ external_gateway_namespace }}.svc.cluster.local:8080"
+              crowdsecLapiKeyFile: "/etc/traefik/crowdsec/BOUNCER_KEY_traefik"
+{%   if external_gateway_crowdsec_appsec_enabled | bool %}
+              crowdsecAppsecEnabled: true
+              crowdsecAppsecHost: "crowdsec.{{ external_gateway_namespace }}.svc.cluster.local:7422"
+              crowdsecAppsecFailureBlock: {{ 'true' if (external_gateway_crowdsec_appsec_failure_block | bool) else 'false' }}
+{%   endif %}
+{% endif %}
+{% if (external_gateway_ip_allowlist | default([]) | length) > 0 %}
+        global-ip-allowlist:
+          ipAllowList:
+            sourceRange:
+{%   for _cidr in external_gateway_ip_allowlist %}
+              - "{{ _cidr }}"
+{%   endfor %}
+{% endif %}
+{% if _extgw_need_oauth2_proxy | default(false) | bool %}
+        keycloak-forward-auth:
+          forwardAuth:
+            address: "http://oauth2-proxy.{{ external_gateway_namespace }}.svc.cluster.local:4180/"
+            trustForwardHeader: true
+            authResponseHeaders:
+              - "X-Auth-Request-User"
+              - "X-Auth-Request-Email"
+              - "X-Auth-Request-Preferred-Username"
+{% endif %}
+{% for _app in _extgw_exposed_apps %}
+{%   if (_app.ip_allowlist | default([]) | length) > 0 %}
+        {{ _app.id }}-ip-allowlist:
+          ipAllowList:
+            sourceRange:
+{%     for _cidr in _app.ip_allowlist %}
+              - "{{ _cidr }}"
+{%     endfor %}
+{%   endif %}
+{% endfor %}
+      routers:
+{% if _extgw_need_oauth2_proxy | default(false) | bool %}
+        oauth2-proxy:
+          rule: "Host(`{{ external_gateway_oauth2_proxy_auth_hostname }}`)"
+          entryPoints:
+            - websecure
+          service: oauth2-proxy
+          tls: {}
+          middlewares:
+{%   if (external_gateway_ip_allowlist | default([]) | length) > 0 %}
+            - global-ip-allowlist
+{%   endif %}
+{%   if external_gateway_crowdsec_enabled | bool %}
+            - crowdsec-bouncer
+{%   endif %}
+            - rate-limit
+            - security-headers
+{% endif %}
+{% for _app in _extgw_exposed_apps %}
+        {{ _app.id }}:
+{%   if _app.key == 'Keycloak' and (external_gateway_keycloak_block_external_admin | bool) %}
+          rule: "Host(`{{ _app.external_hostname }}`) && (PathPrefix(`/realms/`) || PathPrefix(`/resources/`) || PathPrefix(`/js/`))"
+{%   else %}
+          rule: "Host(`{{ _app.external_hostname }}`)"
+{%   endif %}
+          entryPoints:
+            - websecure
+          service: {{ _app.id }}
+          tls: {}
+          middlewares:
+{%   if (_app.ip_allowlist | default([]) | length) > 0 %}
+            - {{ _app.id }}-ip-allowlist
+{%   elif (external_gateway_ip_allowlist | default([]) | length) > 0 %}
+            - global-ip-allowlist
+{%   endif %}
+{%   if external_gateway_crowdsec_enabled | bool %}
+            - crowdsec-bouncer
+{%   endif %}
+            - rate-limit
+            - security-headers
+{%   if _app.require_edge_auth | bool %}
+            - keycloak-forward-auth
+{%   endif %}
+{% endfor %}
+      services:
+{% if _extgw_need_oauth2_proxy | default(false) | bool %}
+        oauth2-proxy:
+          loadBalancer:
+            passHostHeader: true
+            servers:
+              - url: "http://oauth2-proxy.{{ external_gateway_namespace }}.svc.cluster.local:4180"
+{% endif %}
+{% for _app in _extgw_exposed_apps %}
+        {{ _app.id }}:
+          loadBalancer:
+            passHostHeader: true
+            servers:
+              - url: "http://{{ _app.service }}.{{ _app.namespace }}.svc.cluster.local:{{ _app.port }}"
+{% endfor %}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: traefik
+  namespace: {{ external_gateway_namespace }}
+  labels:
+    app.kubernetes.io/name: traefik
+spec:
+  replicas: 1
+  revisionHistoryLimit: 2
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: traefik
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: traefik
+    spec:
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      containers:
+        - name: traefik
+          image: {{ external_gateway_traefik_image }}
+          imagePullPolicy: IfNotPresent
+          args:
+            - "--configFile=/etc/traefik/traefik.yml"
+          ports:
+            - name: websecure
+              containerPort: {{ external_gateway_https_port }}
+              hostPort: {{ external_gateway_https_port }}
+              protocol: TCP
+          volumeMounts:
+            - name: traefik-config
+              mountPath: /etc/traefik/traefik.yml
+              subPath: traefik.yml
+              readOnly: true
+            - name: traefik-config
+              mountPath: /etc/traefik/dynamic/routes.yml
+              subPath: routes.yml
+              readOnly: true
+            - name: wildcard-tls
+              mountPath: /etc/traefik/certs
+              readOnly: true
+            - name: traefik-logs
+              mountPath: /var/log/traefik
+{% if external_gateway_crowdsec_enabled | bool %}
+            - name: crowdsec-secrets
+              mountPath: /etc/traefik/crowdsec
+              readOnly: true
+{% endif %}
+          startupProbe:
+            httpGet:
+              host: 127.0.0.1
+              path: /ping
+              port: {{ external_gateway_traefik_ping_port }}
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 30
+          readinessProbe:
+            httpGet:
+              host: 127.0.0.1
+              path: /ping
+              port: {{ external_gateway_traefik_ping_port }}
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
+          livenessProbe:
+            httpGet:
+              host: 127.0.0.1
+              path: /ping
+              port: {{ external_gateway_traefik_ping_port }}
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 6
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              memory: 512Mi
+      volumes:
+        - name: traefik-config
+          configMap:
+            name: traefik-config
+        - name: wildcard-tls
+          secret:
+            secretName: {{ external_gateway_wildcard_cert_secret_name }}
+        - name: traefik-logs
+          hostPath:
+            path: {{ external_gateway_traefik_log_dir }}
+            type: DirectoryOrCreate
+{% if external_gateway_crowdsec_enabled | bool %}
+        - name: crowdsec-secrets
+          secret:
+            secretName: crowdsec-secrets
+            items:
+              - key: BOUNCER_KEY_traefik
+                path: BOUNCER_KEY_traefik
+{% endif %}

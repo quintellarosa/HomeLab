@@ -1,5 +1,5 @@
 ---
-# Validate global 'domain' and 'networks' inventory math locally before modifying Domain Controller
+# Validate global 'domains' and 'networks' inventory math locally before modifying Domain Controller
 - name: Validate HomeLab network configuration
   hosts: localhost
   become: false

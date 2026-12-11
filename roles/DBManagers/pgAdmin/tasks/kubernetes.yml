@@ -1,0 +1,548 @@
+---
+# Deploy official dpage/pgadmin4 in Kubernetes behind Cilium HTTPS Ingress (https://pgadmin.<domain>)
+# with HomeLab CA trust, optional Keycloak OIDC SSO, and pre-registered HomeLab PostgreSQL servers.
+
+- name: Check Kubernetes master files on target host for pgAdmin
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  loop:
+    - "{{ _pgadmin_k8s_kubeconfig }}"
+    - "{{ _pgadmin_k8s_apiserver_manifest }}"
+  register: _pgadmin_k8s_master_files
+
+- name: Check if Kubernetes Master is running on this host for pgAdmin
+  ansible.builtin.command:
+    cmd: >-
+      kubectl --kubeconfig {{ _pgadmin_k8s_kubeconfig }}
+      get nodes -l node-role.kubernetes.io/control-plane
+      --no-headers
+  register: _pgadmin_k8s_master_running_cmd
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when:
+    - _pgadmin_k8s_master_files.results[0].stat.exists
+    - _pgadmin_k8s_master_files.results[1].stat.exists
+
+- name: Record whether target host has a running Kubernetes Master for pgAdmin
+  ansible.builtin.set_fact:
+    _pgadmin_k8s_has_running_master: >-
+      {{
+        (_pgadmin_k8s_master_files.results[0].stat.exists | default(false))
+        and (_pgadmin_k8s_master_files.results[1].stat.exists | default(false))
+        and (_pgadmin_k8s_master_running_cmd.rc | default(1) == 0)
+        and ((_pgadmin_k8s_master_running_cmd.stdout | default('') | trim | length) > 0)
+      }}
+
+- name: Skip Kubernetes pgAdmin deployment when no running Kubernetes Master is detected
+  ansible.builtin.debug:
+    msg: "Skipping pgAdmin Kubernetes mode: no running Kubernetes Master was detected on this host."
+  when: not (_pgadmin_k8s_has_running_master | bool)
+
+- name: Deploy pgAdmin 4 on Kubernetes
+  when: _pgadmin_k8s_has_running_master | bool
+  block:
+    # Allow pgAdmin pods to connect to local PostgreSQL (leaving roles/DBManagers/PostgreSQL untouched)
+    - name: Check if local PostgreSQL server (psql) is installed for pgAdmin access
+      ansible.builtin.stat:
+        path: /usr/bin/psql
+      register: _pgadmin_local_psql_bin
+      when: _pgadmin_cfg.kubernetes.configure_local_postgres_access | bool
+
+    - name: Allow Kubernetes pod CIDR to connect to local PostgreSQL for pgAdmin
+      when:
+        - _pgadmin_cfg.kubernetes.configure_local_postgres_access | bool
+        - _pgadmin_local_psql_bin.stat.exists | default(false)
+      block:
+        - name: Query active PostgreSQL hba_file path for pgAdmin
+          ansible.builtin.command:
+            argv:
+              - /usr/sbin/runuser
+              - -u
+              - postgres
+              - --
+              - psql
+              - -tA
+              - -c
+              - "SHOW hba_file;"
+          register: _pgadmin_pg_hba_file_cmd
+          changed_when: false
+          check_mode: false
+
+        - name: Allow pgAdmin pods ({{ _pgadmin_k8s_pod_network_cidr }}) in PostgreSQL pg_hba.conf
+          ansible.builtin.blockinfile:
+            path: "{{ _pgadmin_pg_hba_file_cmd.stdout | trim }}"
+            marker: "# {mark} ANSIBLE MANAGED BLOCK - HomeLab pgAdmin PostgreSQL access"
+            block: |
+              host    all    all    {{ _pgadmin_k8s_pod_network_cidr }}    {{ _pgadmin_k8s_pg_hba_auth_method }}
+          when: (_pgadmin_pg_hba_file_cmd.stdout | trim | length) > 0
+          notify: Reload PostgreSQL configuration for pgAdmin
+
+        - name: Check if UFW is installed for pgAdmin PostgreSQL firewall rule (Debian)
+          ansible.builtin.stat:
+            path: /usr/sbin/ufw
+          register: _pgadmin_pg_ufw_bin
+          when: ansible_facts['os_family'] == 'Debian'
+
+        - name: Allow Kubernetes pod CIDR to reach local PostgreSQL in UFW (Debian)
+          ansible.builtin.command:
+            cmd: >-
+              ufw allow
+              from {{ _pgadmin_k8s_pod_network_cidr }}
+              to any port {{ _pgadmin_k8s_pg_port }}
+              proto tcp
+              comment 'HomeLab pgAdmin PostgreSQL'
+          register: _pgadmin_pg_ufw_rule
+          changed_when: >-
+            'Rule added' in _pgadmin_pg_ufw_rule.stdout
+            or 'Rules updated' in _pgadmin_pg_ufw_rule.stdout
+          when:
+            - ansible_facts['os_family'] == 'Debian'
+            - _pgadmin_pg_ufw_bin.stat.exists | default(false)
+
+        - name: Gather service facts to detect firewalld for pgAdmin PostgreSQL access (RedHat / SUSE)
+          ansible.builtin.service_facts:
+          when: ansible_facts['os_family'] in ['RedHat', 'Suse']
+
+        - name: Allow Kubernetes pod CIDR to reach local PostgreSQL in firewalld (RedHat / SUSE)
+          when:
+            - ansible_facts['os_family'] in ['RedHat', 'Suse']
+            - "'firewalld.service' in ansible_facts.services"
+            - ansible_facts.services['firewalld.service'].state == 'running'
+          block:
+            - name: Set firewalld rich rule for pgAdmin pod access to PostgreSQL
+              ansible.builtin.set_fact:
+                _pgadmin_pg_firewalld_rule: >-
+                  rule family="ipv4" source address="{{ _pgadmin_k8s_pod_network_cidr }}" port port="{{ _pgadmin_k8s_pg_port }}" protocol="tcp" accept
+
+            - name: Check whether pgAdmin PostgreSQL rich rule exists in firewalld
+              ansible.builtin.command:
+                argv:
+                  - firewall-cmd
+                  - --permanent
+                  - "--query-rich-rule={{ _pgadmin_pg_firewalld_rule }}"
+              register: _pgadmin_pg_firewalld_query
+              changed_when: false
+              failed_when: false
+              check_mode: false
+
+            - name: Add pgAdmin PostgreSQL rich rule to firewalld
+              ansible.builtin.command:
+                argv:
+                  - firewall-cmd
+                  - --permanent
+                  - "--add-rich-rule={{ _pgadmin_pg_firewalld_rule }}"
+              when: _pgadmin_pg_firewalld_query.rc != 0
+              changed_when: true
+              register: _pgadmin_pg_firewalld_added
+
+            - name: Reload firewalld to apply pgAdmin PostgreSQL rule
+              ansible.builtin.command:
+                cmd: firewall-cmd --reload
+              when: _pgadmin_pg_firewalld_added is changed
+              changed_when: true
+
+        - name: Flush PostgreSQL handlers before deploying pgAdmin
+          ansible.builtin.meta: flush_handlers
+
+    - name: Ensure pgAdmin namespace exists
+      ansible.builtin.shell:
+        cmd: >-
+          kubectl --kubeconfig {{ _pgadmin_k8s_kubeconfig }} create namespace {{ _pgadmin_k8s_namespace }}
+          --dry-run=client -o yaml
+          | kubectl --kubeconfig {{ _pgadmin_k8s_kubeconfig }} apply -f -
+      when: not ansible_check_mode
+      register: _pgadmin_k8s_ns_apply
+      changed_when: "'created' in _pgadmin_k8s_ns_apply.stdout"
+
+    - name: Check if HomeLab Root CA certificate file exists for pgAdmin
+      ansible.builtin.stat:
+        path: "{{ _pgadmin_k8s_ca_cert_file }}"
+      register: _pgadmin_k8s_ca_cert_stat
+
+    - name: Create or update combined system + HomeLab Root CA bundle Secret for pgAdmin
+      when:
+        - _pgadmin_k8s_ca_cert_stat.stat.exists
+        - not ansible_check_mode
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - |
+            import json
+            import os
+            import subprocess
+            import sys
+
+            kubeconfig, ns, secret_name, ca_file = sys.argv[1:5]
+            bundle_parts = []
+            for p in (
+                "/etc/ssl/certs/ca-certificates.crt",
+                "/etc/pki/tls/certs/ca-bundle.crt",
+                "/etc/ssl/ca-bundle.pem",
+            ):
+                if os.path.isfile(p):
+                    with open(p, "r", encoding="utf-8", errors="ignore") as fh:
+                        bundle_parts.append(fh.read().strip())
+                    break
+            with open(ca_file, "r", encoding="utf-8") as fh:
+                homelab_ca = fh.read().strip()
+            if homelab_ca and homelab_ca not in "\n".join(bundle_parts):
+                bundle_parts.append(homelab_ca)
+            merged = "\n".join(p for p in bundle_parts if p) + "\n"
+            secret_obj = {
+                "apiVersion": "v1",
+                "kind": "Secret",
+                "metadata": {"name": secret_name, "namespace": ns},
+                "type": "Opaque",
+                "stringData": {"ca-certificates.crt": merged},
+            }
+            out = subprocess.check_output(
+                ["kubectl", "--kubeconfig", kubeconfig, "apply", "-f", "-"],
+                input=json.dumps(secret_obj),
+                text=True,
+            ).strip()
+            print(out)
+          - "{{ _pgadmin_k8s_kubeconfig }}"
+          - "{{ _pgadmin_k8s_namespace }}"
+          - "{{ _pgadmin_k8s_ca_secret_name }}"
+          - "{{ _pgadmin_k8s_ca_cert_file }}"
+      register: _pgadmin_k8s_ca_secret_apply
+      changed_when: >-
+        ('created' in (_pgadmin_k8s_ca_secret_apply.stdout | default('')))
+        or ('configured' in (_pgadmin_k8s_ca_secret_apply.stdout | default('')))
+
+    - name: Record whether pgAdmin CA bundle Secret is available
+      ansible.builtin.set_fact:
+        _pgadmin_k8s_ca_bundle_created: "{{ _pgadmin_k8s_ca_cert_stat.stat.exists | default(false) | bool }}"
+
+    - name: Auto-provision Keycloak OIDC client and sync pgAdmin credentials Secret
+      when: not ansible_check_mode
+      no_log: true
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - |
+            import base64
+            import json
+            import os
+            import secrets
+            import ssl
+            import subprocess
+            import sys
+            import urllib.error
+            import urllib.parse
+            import urllib.request
+
+            (
+                kubeconfig,
+                ns,
+                secret_name,
+                pgadmin_hostname,
+                default_email,
+                default_password,
+                oidc_enabled_str,
+                kc_hostname,
+                kc_realm,
+                kc_admin_user,
+                kc_admin_pass,
+                oidc_client_id,
+                oidc_client_secret,
+                ca_file,
+            ) = sys.argv[1:15]
+
+            oidc_enabled = oidc_enabled_str.lower() == "true"
+
+            def get_existing_secret():
+                try:
+                    raw = subprocess.check_output(
+                        ["kubectl", "--kubeconfig", kubeconfig, "-n", ns, "get", "secret", secret_name, "-o", "json"],
+                        stderr=subprocess.DEVNULL,
+                        text=True,
+                    )
+                    data = json.loads(raw).get("data") or {}
+                    return {k: base64.b64decode(v).decode() for k, v in data.items() if v}
+                except subprocess.CalledProcessError:
+                    return {}
+
+            existing_sec = get_existing_secret()
+
+            if not default_password:
+                default_password = existing_sec.get("PGADMIN_DEFAULT_PASSWORD") or secrets.token_urlsafe(18)
+
+            oidc_active = False
+            if oidc_enabled and not oidc_client_secret and kc_admin_pass:
+                ctx = ssl.create_default_context()
+                if ca_file and os.path.exists(ca_file):
+                    ctx.load_verify_locations(cafile=ca_file)
+
+                kc_api_candidates = [f"https://{kc_hostname}"]
+                try:
+                    kc_svc_ip = subprocess.check_output(
+                        ["kubectl", "--kubeconfig", kubeconfig, "-n", "keycloak", "get", "svc", "-o", "jsonpath={.items[0].spec.clusterIP}"],
+                        stderr=subprocess.DEVNULL,
+                        text=True,
+                    ).strip()
+                    if kc_svc_ip and kc_svc_ip != "None":
+                        kc_api_candidates.append(f"http://{kc_svc_ip}")
+                except Exception:
+                    pass
+
+                kc_api_url = kc_api_candidates[0]
+
+                def kc_req(method, path, data=None, token=None, form=False, base_url=None):
+                    headers = {}
+                    body = None
+                    if token:
+                        headers["Authorization"] = f"Bearer {token}"
+                    if data is not None:
+                        if form:
+                            body = urllib.parse.urlencode(data).encode()
+                            headers["Content-Type"] = "application/x-www-form-urlencoded"
+                        else:
+                            body = json.dumps(data).encode()
+                            headers["Content-Type"] = "application/json"
+                    req = urllib.request.Request(f"{base_url or kc_api_url}{path}", data=body, headers=headers, method=method)
+                    try:
+                        with urllib.request.urlopen(req, context=ctx, timeout=15) as resp:
+                            raw = resp.read().decode()
+                            return resp.status, (json.loads(raw) if raw else None)
+                    except urllib.error.HTTPError as exc:
+                        raw = exc.read().decode() if exc.fp else ""
+                        return exc.code, raw
+                    except Exception:
+                        return 0, None
+
+                st, tok = 0, None
+                for candidate in kc_api_candidates:
+                    st, tok = kc_req(
+                        "POST",
+                        "/realms/master/protocol/openid-connect/token",
+                        data={
+                            "grant_type": "password",
+                            "client_id": "admin-cli",
+                            "username": kc_admin_user,
+                            "password": kc_admin_pass,
+                        },
+                        form=True,
+                        base_url=candidate,
+                    )
+                    if st == 200 and isinstance(tok, dict) and tok.get("access_token"):
+                        kc_api_url = candidate
+                        break
+
+                if st == 200 and isinstance(tok, dict) and tok.get("access_token"):
+                    token = tok["access_token"]
+                    st_r, _ = kc_req("GET", f"/admin/realms/{kc_realm}", token=token)
+                    if st_r == 200:
+                        st_c, clients = kc_req(
+                            "GET",
+                            f"/admin/realms/{kc_realm}/clients?clientId={urllib.parse.quote(oidc_client_id)}",
+                            token=token,
+                        )
+                        existing = next((c for c in (clients or []) if c.get("clientId") == oidc_client_id), None) if st_c == 200 else None
+                        redirect_uri = f"https://{pgadmin_hostname}/oauth2/authorize"
+                        web_origin = f"https://{pgadmin_hostname}"
+                        payload = {
+                            "clientId": oidc_client_id,
+                            "name": "pgAdmin 4",
+                            "enabled": True,
+                            "protocol": "openid-connect",
+                            "publicClient": False,
+                            "standardFlowEnabled": True,
+                            "implicitFlowEnabled": False,
+                            "directAccessGrantsEnabled": False,
+                            "serviceAccountsEnabled": False,
+                            "redirectUris": [redirect_uri],
+                            "webOrigins": [web_origin],
+                            "rootUrl": web_origin,
+                            "baseUrl": web_origin,
+                        }
+                        if not existing:
+                            st_cr, _ = kc_req("POST", f"/admin/realms/{kc_realm}/clients", data=payload, token=token)
+                            if st_cr in (200, 201, 204):
+                                st_c, clients = kc_req(
+                                    "GET",
+                                    f"/admin/realms/{kc_realm}/clients?clientId={urllib.parse.quote(oidc_client_id)}",
+                                    token=token,
+                                )
+                                existing = next((c for c in (clients or []) if c.get("clientId") == oidc_client_id), None)
+                        else:
+                            cur_uris = set(existing.get("redirectUris") or [])
+                            if redirect_uri not in cur_uris:
+                                existing["redirectUris"] = sorted(cur_uris.union([redirect_uri]))
+                                existing["webOrigins"] = sorted(set(existing.get("webOrigins") or []).union([web_origin]))
+                                kc_req("PUT", f"/admin/realms/{kc_realm}/clients/{existing['id']}", data=existing, token=token)
+
+                        if existing and existing.get("id"):
+                            st_s, sec_obj = kc_req(
+                                "GET",
+                                f"/admin/realms/{kc_realm}/clients/{existing['id']}/client-secret",
+                                token=token,
+                            )
+                            if st_s == 200 and isinstance(sec_obj, dict) and sec_obj.get("value"):
+                                oidc_client_secret = sec_obj["value"]
+
+            if oidc_enabled and not oidc_client_secret and existing_sec.get("PGADMIN_OIDC_CLIENT_SECRET"):
+                oidc_client_secret = existing_sec["PGADMIN_OIDC_CLIENT_SECRET"]
+
+            desired = {
+                "PGADMIN_DEFAULT_EMAIL": default_email,
+                "PGADMIN_DEFAULT_PASSWORD": default_password,
+            }
+            if oidc_enabled and oidc_client_id and oidc_client_secret:
+                desired["PGADMIN_OIDC_CLIENT_SECRET"] = oidc_client_secret
+                oidc_active = True
+
+            apply_out = "unchanged"
+            if existing_sec != desired:
+                secret_obj = {
+                    "apiVersion": "v1",
+                    "kind": "Secret",
+                    "metadata": {"name": secret_name, "namespace": ns},
+                    "type": "Opaque",
+                    "stringData": desired,
+                }
+                apply_out = subprocess.check_output(
+                    ["kubectl", "--kubeconfig", kubeconfig, "apply", "-f", "-"],
+                    input=json.dumps(secret_obj),
+                    text=True,
+                ).strip()
+
+            print(json.dumps({"oidc_active": oidc_active, "apply": apply_out}))
+          - "{{ _pgadmin_k8s_kubeconfig }}"
+          - "{{ _pgadmin_k8s_namespace }}"
+          - "{{ _pgadmin_k8s_name }}-secrets"
+          - "{{ _pgadmin_k8s_hostname }}"
+          - "{{ _pgadmin_k8s_default_email }}"
+          - "{{ _pgadmin_k8s_default_password }}"
+          - "{{ _pgadmin_k8s_oidc_enabled | string }}"
+          - "{{ _pgadmin_k8s_keycloak_hostname }}"
+          - "{{ _pgadmin_k8s_oidc_realm }}"
+          - "{{ _pgadmin_k8s_oidc_keycloak_admin_user }}"
+          - "{{ _pgadmin_k8s_oidc_keycloak_admin_password }}"
+          - "{{ _pgadmin_k8s_oidc_client_id }}"
+          - "{{ _pgadmin_k8s_oidc_client_secret }}"
+          - "{{ _pgadmin_k8s_ca_cert_file }}"
+      register: _pgadmin_k8s_secret_apply
+      changed_when: >-
+        ('created' in (_pgadmin_k8s_secret_apply.stdout | default('')))
+        or ('configured' in (_pgadmin_k8s_secret_apply.stdout | default('')))
+
+    - name: Record whether pgAdmin Keycloak OIDC is active
+      ansible.builtin.set_fact:
+        _pgadmin_k8s_oidc_active: >-
+          {{
+            ((_pgadmin_k8s_secret_apply.stdout | default('{}') | from_json).oidc_active | default(false))
+            if (not ansible_check_mode)
+            else (_pgadmin_k8s_oidc_enabled | bool)
+          }}
+
+    - name: Build pre-registered PostgreSQL servers.json from inventory
+      ansible.builtin.set_fact:
+        _pgadmin_k8s_servers_json: >-
+          {%- set srv_map = {} -%}
+          {%- if (_pgadmin_cfg.kubernetes.servers | default([]) | length) > 0 -%}
+            {%- for s in _pgadmin_cfg.kubernetes.servers -%}
+              {%- set _ = srv_map.update({
+                (loop.index | string): {
+                  'Name': s.name | default('PostgreSQL ' ~ loop.index),
+                  'Group': s.group | default('HomeLab'),
+                  'Host': s.host,
+                  'Port': (s.port | default(5432) | int),
+                  'MaintenanceDB': s.maintenance_db | default('postgres'),
+                  'Username': s.username | default('postgres'),
+                  'Shared': (s.shared | default(true) | bool),
+                  'SharedUsername': s.shared_username | default(s.username | default('postgres')),
+                  'SSLMode': s.sslmode | default('prefer')
+                }
+              }) -%}
+            {%- endfor -%}
+          {%- else -%}
+            {%- set _idx = namespace(n=0) -%}
+            {%- for pg_host in (groups['PostgreSQL'] | default([])) -%}
+              {%- set hv = hostvars[pg_host] | default({}) -%}
+              {%- set addr = hv.ansible_host | default('') -%}
+              {%- if (addr | length) == 0 and networks is defined and (bind_to_interface | default('') in networks) -%}
+                {%- set addr = networks[bind_to_interface].gateway -%}
+              {%- endif -%}
+              {%- if (addr | length) > 0 -%}
+                {%- set _idx.n = _idx.n + 1 -%}
+                {%- set _ = srv_map.update({
+                  (_idx.n | string): {
+                    'Name': pg_host,
+                    'Group': 'HomeLab',
+                    'Host': addr,
+                    'Port': 5432,
+                    'MaintenanceDB': 'postgres',
+                    'Username': 'postgres',
+                    'Shared': true,
+                    'SharedUsername': 'postgres',
+                    'SSLMode': 'prefer'
+                  }
+                }) -%}
+              {%- endif -%}
+            {%- endfor -%}
+          {%- endif -%}
+          {{ {'Servers': srv_map} | to_nice_json }}
+
+    - name: Ensure pgAdmin manifest directory exists
+      ansible.builtin.file:
+        path: "{{ _pgadmin_k8s_manifest_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Render pgAdmin Kubernetes manifests
+      ansible.builtin.template:
+        src: pgadmin-k8s.yaml.j2
+        dest: "{{ _pgadmin_k8s_manifest_dir }}/{{ _pgadmin_k8s_name }}.yaml"
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Apply pgAdmin Kubernetes manifests
+      ansible.builtin.command:
+        cmd: >-
+          kubectl --kubeconfig {{ _pgadmin_k8s_kubeconfig }}
+          apply -f {{ _pgadmin_k8s_manifest_dir }}/{{ _pgadmin_k8s_name }}.yaml
+      when: not ansible_check_mode
+      register: _pgadmin_k8s_manifest_apply
+      changed_when: >-
+        ('created' in _pgadmin_k8s_manifest_apply.stdout)
+        or ('configured' in _pgadmin_k8s_manifest_apply.stdout)
+
+    - name: Restart pgAdmin deployment if ConfigMap or Secret changed
+      ansible.builtin.command:
+        cmd: >-
+          kubectl --kubeconfig {{ _pgadmin_k8s_kubeconfig }}
+          -n {{ _pgadmin_k8s_namespace }}
+          rollout restart deployment/{{ _pgadmin_k8s_name }}
+      when:
+        - not ansible_check_mode
+        - >-
+          (_pgadmin_k8s_secret_apply is changed)
+          or (_pgadmin_k8s_ca_secret_apply is changed)
+          or (('configmap/' ~ _pgadmin_k8s_name ~ '-config configured') in (_pgadmin_k8s_manifest_apply.stdout | default('')))
+        - "'deployment.apps/' ~ _pgadmin_k8s_name ~ ' created' not in (_pgadmin_k8s_manifest_apply.stdout | default(''))"
+      changed_when: true
+
+    - name: Wait for pgAdmin deployment to become Ready
+      ansible.builtin.command:
+        cmd: >-
+          kubectl --kubeconfig {{ _pgadmin_k8s_kubeconfig }}
+          -n {{ _pgadmin_k8s_namespace }}
+          rollout status deployment/{{ _pgadmin_k8s_name }} --timeout=240s
+      when: not ansible_check_mode
+      changed_when: false
+
+    - name: Report pgAdmin Kubernetes deployment summary
+      ansible.builtin.debug:
+        msg: >-
+          pgAdmin 4 ({{ _pgadmin_k8s_image }}) is active in namespace '{{ _pgadmin_k8s_namespace }}'.
+          Web UI: https://{{ _pgadmin_k8s_hostname }}
+          (Keycloak OIDC SSO={{ _pgadmin_k8s_oidc_active }}, local admin email={{ _pgadmin_k8s_default_email }},
+          retrieve local password: kubectl -n {{ _pgadmin_k8s_namespace }} get secret {{ _pgadmin_k8s_name }}-secrets -o jsonpath='{.data.PGADMIN_DEFAULT_PASSWORD}' | base64 -d).
+      when: (_pgadmin_k8s_manifest_apply is changed) or (_pgadmin_k8s_secret_apply is changed)

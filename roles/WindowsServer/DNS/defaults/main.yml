@@ -8,8 +8,8 @@ _win_dns_net_name: >-
   }}
 _win_dns_net: "{{ networks[_win_dns_net_name] }}"
 
-# Authoritative domain and network values derived from global inventory 'domain' and 'networks'
-win_dns_domain: "{{ domain }}"
+# Authoritative domain and network values derived from global inventory 'domains.internal' and 'networks'
+win_dns_domain: "{{ domains.internal }}"
 win_dns_network_base: "{{ _win_dns_net.base }}"
 win_dns_prefix_length: "{{ _win_dns_net.prefix_length | int }}"
 

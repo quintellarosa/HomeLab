@@ -1,0 +1,17 @@
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ external_gateway_wildcard_cert_name }}
+  namespace: {{ external_gateway_namespace }}
+spec:
+  secretName: {{ external_gateway_wildcard_cert_secret_name }}
+  duration: 2160h
+  renewBefore: 360h
+  commonName: "*.{{ external_gateway_external_domain }}"
+  dnsNames:
+    - "*.{{ external_gateway_external_domain }}"
+    - "{{ external_gateway_external_domain }}"
+  issuerRef:
+    name: {{ external_gateway_cert_issuer }}
+    kind: ClusterIssuer

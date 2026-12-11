@@ -3,10 +3,12 @@ all:
   vars:
 
     ##################################################
-    ##                    Domain                    ##
+    ##                    Domains                   ##
     ##################################################
 
-    domain: "quintellarosa.home"
+    domains:
+      internal: "quintellarosa.home"
+      external: "quintellarosa.com"
     # In AWX, pass target_user in Inventory Vars (with Overwrite Variables off) or Job Template Extra Vars.
     # Falls back to ansible_user (AWX Machine Credential) and then local SUDO_USER/USER for CLI runs.
     target_user: "{{ ansible_user | default(lookup('ansible.builtin.env', 'SUDO_USER') or lookup('ansible.builtin.env', 'USER'), true) }}"
@@ -274,10 +276,12 @@ all:
       hosts:
         DellPrecision7550:
           pgadmin:
-            mode: "desktop"
-            state: "latest"
-            apparmor:
-              enabled: true
+            mode: "kubernetes"
+            kubernetes:
+              hostname: "pgadmin.{{ domains.internal }}"
+              expose_to_internet: false
+              oidc:
+                enabled: true
           
 
     ## Kubernetes clusters
@@ -289,8 +293,15 @@ all:
             k8s_cluster: "local"
             attached_networks: ["lab01"]
             cni: "cilium"
+            external_gateway:
+              bind_ip: "192.168.15.200"
+              cert_issuer: "letsencrypt-prod"
+              # Optional global IP allowlist (CIDRs). Leave empty [] to allow from anywhere.
+              # Example: ["200.x.y.z/32"] — individual apps also support 'external_ip_allowlist: [...]'.
+              ip_allowlist: []
             deploys:
               AWX:
+                expose_to_internet: false
                 postgresql:
                   host: "{{ networks.lab01.gateway }}"
                   port: 5432
@@ -298,6 +309,7 @@ all:
                   database: "awx"
                   user: "awx"
               GitLab:
+                expose_to_internet: false
                 postgresql:
                   host: "{{ networks.lab01.gateway }}"
                   port: 5432
@@ -305,6 +317,7 @@ all:
                   database: "gitlabhq_production"
                   user: "gitlab"
               Keycloak:
+                expose_to_internet: false
                 postgresql:
                   host: "{{ networks.lab01.gateway }}"
                   port: 5432
@@ -312,6 +325,7 @@ all:
                   database: "keycloak"
                   user: "keycloak"
               Backstage:
+                expose_to_internet: false
                 postgresql:
                   host: "{{ networks.lab01.gateway }}"
                   port: 5432
@@ -320,11 +334,18 @@ all:
                   user: "backstage"
                 kubernetes:
                   enabled: true
-              ArgoCD: {}
-              Crossplane: {}
-              Headlamp: {}
-              HubbleUI: {}
+              ArgoCD:
+                expose_to_internet: false
+              Crossplane:
+                expose_to_internet: false
+              Kaniko:
+                expose_to_internet: false
+              Headlamp:
+                expose_to_internet: false
+              HubbleUI:
+                expose_to_internet: false
               RomM:
+                expose_to_internet: true
                 postgresql:
                   host: "{{ networks.lab01.gateway }}"
                   port: 5432

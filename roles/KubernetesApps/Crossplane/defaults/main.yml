@@ -4,6 +4,7 @@ crossplane_deploy_defaults:
   version: "2.5.0"
   namespace: "crossplane-system"
   release_name: "crossplane"
+  expose_to_internet: false
   replicas: 1
   revision_history_limit: 2
   rbac_manager:
@@ -35,6 +36,7 @@ _crossplane_cfg: >-
 crossplane_version: "{{ _crossplane_cfg.version | regex_replace('^v', '') }}"
 crossplane_namespace: "{{ _crossplane_cfg.namespace }}"
 crossplane_release_name: "{{ _crossplane_cfg.release_name }}"
+crossplane_expose_to_internet: "{{ _crossplane_cfg.expose_to_internet | bool }}"
 crossplane_chart_repo_name: "crossplane-stable"
 crossplane_chart_repo_url: "https://charts.crossplane.io/stable"
 crossplane_manifest_dir: "/etc/kubernetes/crossplane"

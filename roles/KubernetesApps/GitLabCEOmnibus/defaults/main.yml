@@ -5,7 +5,9 @@ gitlab_deploy_defaults:
   name: "gitlab"
   namespace: "gitlab"
   image: "gitlab/gitlab-ce:19.6.2-ce.0"
-  hostname: "gitlab.{{ domain }}"
+  hostname: "gitlab.{{ domains.internal }}"
+  expose_to_internet: false
+  external_hostname: "{{ ('gitlab.' ~ domains.external) if (domains.external | default('') | length > 0) else '' }}"
   postgresql:
     host: "{{ networks[_gitlab_primary_network].gateway if (networks is defined and (_gitlab_primary_network in networks)) else '' }}"
     port: 5432
@@ -31,8 +33,10 @@ gitlab_namespace: "{{ _gitlab_cfg.namespace }}"
 gitlab_image: "{{ _gitlab_cfg.image }}"
 gitlab_manifest_dir: "/etc/kubernetes/gitlab"
 
-# Web UI & TLS settings (follows global inventory 'domain')
+# Web UI & TLS settings (follows global inventory 'domains')
 gitlab_hostname: "{{ _gitlab_cfg.hostname }}"
+gitlab_expose_to_internet: "{{ _gitlab_cfg.expose_to_internet | bool }}"
+gitlab_external_hostname: "{{ _gitlab_cfg.external_hostname }}"
 gitlab_ingress_class_name: "cilium"
 gitlab_cert_manager_issuer: "homelab-ca"
 gitlab_tls_secret_name: "{{ gitlab_name }}-tls-secret"

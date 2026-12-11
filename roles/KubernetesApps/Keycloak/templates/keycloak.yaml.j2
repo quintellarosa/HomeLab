@@ -36,8 +36,15 @@ spec:
               value: "postgres"
             - name: KC_DB_URL
               value: "jdbc:postgresql://{{ keycloak_pg_host }}:{{ keycloak_pg_port }}/{{ keycloak_pg_database }}?sslmode={{ keycloak_pg_sslmode }}"
+{% if keycloak_expose_to_internet | default(false) | bool %}
+            - name: KC_HOSTNAME_STRICT
+              value: "false"
+            - name: KC_HOSTNAME_BACKCHANNEL_DYNAMIC
+              value: "true"
+{% else %}
             - name: KC_HOSTNAME
               value: "https://{{ keycloak_hostname }}"
+{% endif %}
             - name: KC_PROXY_HEADERS
               value: "xforwarded"
             - name: KC_HTTP_ENABLED

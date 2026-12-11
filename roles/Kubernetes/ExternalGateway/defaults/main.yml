@@ -1,0 +1,180 @@
+---
+# Object-like role defaults recursively overridden by inventory 'external_gateway' (inventory prevails)
+external_gateway_defaults:
+  enabled: true
+  namespace: "external-gateway"
+  # Leave bind_ip / bind_interface empty to auto-detect the host's physical LAN interface (e.g., 192.168.15.200)
+  bind_ip: ""
+  bind_interface: ""
+  https_port: 443
+  # cert-manager ClusterIssuer for *.domains.external ('letsencrypt-prod' or 'letsencrypt-staging')
+  cert_issuer: "letsencrypt-prod"
+  wildcard_cert_name: "external-wildcard-tls"
+  wildcard_cert_secret_name: "external-wildcard-tls"
+  # Global IP allowlist (list of CIDRs, e.g. ["200.x.y.z/32"]). Empty list = allow from anywhere.
+  # Individual apps can also override with 'external_ip_allowlist: [...]' in inventory.yml.
+  ip_allowlist: []
+  rate_limit:
+    average: 100
+    burst: 200
+    period: "1s"
+  # Block Keycloak /admin externally when Keycloak.expose_to_internet is true (exposes only /realms, /resources, /js)
+  keycloak_block_external_admin: true
+  configure_firewall: true
+  timezone: "America/Sao_Paulo"
+  traefik:
+    image: "traefik:v3"
+    ping_port: 18082
+    log_dir: "/var/log/external-gateway-traefik"
+    crowdsec_plugin_version: "v1.8.3"
+  crowdsec:
+    enabled: true
+    image: "crowdsecurity/crowdsec:latest"
+    appsec_enabled: true
+    appsec_failure_block: false
+    collections: "crowdsecurity/traefik crowdsecurity/http-cve crowdsecurity/base-http-scenarios crowdsecurity/appsec-virtual-patching crowdsecurity/appsec-generic-rules"
+    storage_size: "1Gi"
+    storage_class: ""
+    bouncer_key: ""
+  oauth2_proxy:
+    image: "quay.io/oauth2-proxy/oauth2-proxy:v7.15.6"
+    auth_subdomain: "auth"
+    keycloak_realm: "homelab"
+    client_id: "oauth2-proxy"
+    client_secret: ""
+    cookie_secret: ""
+
+_external_gateway_cfg: >-
+  {{
+    external_gateway_defaults
+    | combine(
+        (external_gateway | default({}))
+        if (external_gateway is defined and external_gateway is mapping)
+        else {},
+        recursive=True
+      )
+  }}
+
+# Derived ExternalGateway settings
+external_gateway_enabled: "{{ _external_gateway_cfg.enabled | bool }}"
+external_gateway_namespace: "{{ _external_gateway_cfg.namespace }}"
+external_gateway_manifest_dir: "/etc/kubernetes/external-gateway"
+external_gateway_external_domain: "{{ domains.external | default('') }}"
+external_gateway_internal_domain: "{{ domains.internal | default('') }}"
+
+external_gateway_bind_ip: "{{ _external_gateway_cfg.bind_ip | default('', true) }}"
+external_gateway_bind_interface: "{{ _external_gateway_cfg.bind_interface | default('', true) }}"
+external_gateway_https_port: "{{ _external_gateway_cfg.https_port | int }}"
+
+external_gateway_cert_issuer: "{{ _external_gateway_cfg.cert_issuer }}"
+external_gateway_wildcard_cert_name: "{{ _external_gateway_cfg.wildcard_cert_name }}"
+external_gateway_wildcard_cert_secret_name: "{{ _external_gateway_cfg.wildcard_cert_secret_name }}"
+
+external_gateway_ip_allowlist: "{{ _external_gateway_cfg.ip_allowlist | default([]) }}"
+external_gateway_rate_limit_average: "{{ _external_gateway_cfg.rate_limit.average | int }}"
+external_gateway_rate_limit_burst: "{{ _external_gateway_cfg.rate_limit.burst | int }}"
+external_gateway_rate_limit_period: "{{ _external_gateway_cfg.rate_limit.period }}"
+external_gateway_keycloak_block_external_admin: "{{ _external_gateway_cfg.keycloak_block_external_admin | bool }}"
+external_gateway_configure_firewall: "{{ _external_gateway_cfg.configure_firewall | bool }}"
+external_gateway_timezone: "{{ _external_gateway_cfg.timezone }}"
+
+# Traefik edge reverse proxy settings
+external_gateway_traefik_image: "{{ _external_gateway_cfg.traefik.image }}"
+external_gateway_traefik_ping_port: "{{ _external_gateway_cfg.traefik.ping_port | int }}"
+external_gateway_traefik_log_dir: "{{ _external_gateway_cfg.traefik.log_dir }}"
+external_gateway_traefik_crowdsec_plugin_version: "{{ _external_gateway_cfg.traefik.crowdsec_plugin_version }}"
+
+# CrowdSec IPS / AppSec WAF settings
+external_gateway_crowdsec_enabled: "{{ _external_gateway_cfg.crowdsec.enabled | bool }}"
+external_gateway_crowdsec_image: "{{ _external_gateway_cfg.crowdsec.image }}"
+external_gateway_crowdsec_appsec_enabled: "{{ _external_gateway_cfg.crowdsec.appsec_enabled | bool }}"
+external_gateway_crowdsec_appsec_failure_block: "{{ _external_gateway_cfg.crowdsec.appsec_failure_block | bool }}"
+external_gateway_crowdsec_collections: "{{ _external_gateway_cfg.crowdsec.collections }}"
+external_gateway_crowdsec_storage_size: "{{ _external_gateway_cfg.crowdsec.storage_size }}"
+external_gateway_crowdsec_storage_class: "{{ _external_gateway_cfg.crowdsec.storage_class }}"
+external_gateway_crowdsec_bouncer_key: "{{ vault_external_gateway_crowdsec_bouncer_key | default(_external_gateway_cfg.crowdsec.bouncer_key, true) }}"
+
+# oauth2-proxy ForwardAuth (Keycloak OIDC) settings — deployed automatically when any exposed app has require_edge_auth=true
+external_gateway_oauth2_proxy_image: "{{ _external_gateway_cfg.oauth2_proxy.image }}"
+external_gateway_oauth2_proxy_auth_subdomain: "{{ _external_gateway_cfg.oauth2_proxy.auth_subdomain }}"
+external_gateway_oauth2_proxy_auth_hostname: "{{ external_gateway_oauth2_proxy_auth_subdomain }}.{{ external_gateway_external_domain }}"
+external_gateway_oauth2_proxy_keycloak_realm: "{{ _external_gateway_cfg.oauth2_proxy.keycloak_realm }}"
+external_gateway_oauth2_proxy_keycloak_internal_hostname: "keycloak.{{ external_gateway_internal_domain }}"
+external_gateway_oauth2_proxy_keycloak_external_hostname: "keycloak.{{ external_gateway_external_domain }}"
+external_gateway_oauth2_proxy_keycloak_admin_user: "admin"
+external_gateway_oauth2_proxy_keycloak_admin_password: "{{ vault_keycloak_admin_password | default('') }}"
+external_gateway_oauth2_proxy_client_id: "{{ _external_gateway_cfg.oauth2_proxy.client_id }}"
+external_gateway_oauth2_proxy_client_secret: "{{ vault_oauth2_proxy_client_secret | default(_external_gateway_cfg.oauth2_proxy.client_secret, true) }}"
+external_gateway_oauth2_proxy_cookie_secret: "{{ vault_oauth2_proxy_cookie_secret | default(_external_gateway_cfg.oauth2_proxy.cookie_secret, true) }}"
+
+# HomeLab Private Root CA (for talking to internal Keycloak Admin API over HTTPS during OIDC client sync)
+external_gateway_ca_cert_file: "/etc/kubernetes/homelab-root-ca.crt"
+
+# Built-in mapping of HomeLab Kubernetes apps -> ClusterIP service & default edge auth policy.
+# Any app in inventory 'deploys:' (or 'pgadmin.kubernetes') with 'expose_to_internet: true' is routed automatically.
+# Per-app overrides supported in inventory.yml: external_hostname, require_edge_auth, external_ip_allowlist.
+external_gateway_app_catalog:
+  AWX:
+    subdomain: "awx"
+    namespace: "awx"
+    service: "awx-service"
+    port: 80
+    require_edge_auth: true
+  GitLab:
+    subdomain: "gitlab"
+    namespace: "gitlab"
+    service: "gitlab"
+    port: 80
+    require_edge_auth: true
+  GitLabCEOmnibus:
+    subdomain: "gitlab"
+    namespace: "gitlab"
+    service: "gitlab"
+    port: 80
+    require_edge_auth: true
+  Keycloak:
+    subdomain: "keycloak"
+    namespace: "keycloak"
+    service: "keycloak"
+    port: 80
+    require_edge_auth: false
+  Backstage:
+    subdomain: "backstage"
+    namespace: "backstage"
+    service: "backstage"
+    port: 80
+    require_edge_auth: true
+  ArgoCD:
+    subdomain: "argocd"
+    namespace: "argocd"
+    service: "argocd-server"
+    port: 80
+    require_edge_auth: true
+  Headlamp:
+    subdomain: "headlamp"
+    namespace: "headlamp"
+    service: "headlamp"
+    port: 80
+    require_edge_auth: true
+  HubbleUI:
+    subdomain: "hubble"
+    namespace: "kube-system"
+    service: "hubble-ui"
+    port: 80
+    require_edge_auth: true
+  RomM:
+    subdomain: "romm"
+    namespace: "romm"
+    service: "romm"
+    port: 80
+    require_edge_auth: false
+  pgAdmin:
+    subdomain: "pgadmin"
+    namespace: "pgadmin"
+    service: "pgadmin"
+    port: 80
+    require_edge_auth: true
+
+# Kubernetes control-plane detection paths (kubeadm master)
+external_gateway_kubeconfig: "/etc/kubernetes/admin.conf"
+external_gateway_apiserver_manifest: "/etc/kubernetes/manifests/kube-apiserver.yaml"

@@ -4,7 +4,7 @@
     that:
       - win_ad_domain_name is defined
       - (win_ad_domain_name | length) > 0
-    fail_msg: "domain must be defined in inventory.yml before running ActiveDirectoryDomainServices."
+    fail_msg: "domains.internal must be defined in inventory.yml before running ActiveDirectoryDomainServices."
 
 - name: Ensure AD-Domain-Services Windows feature is installed
   ansible.windows.win_feature:

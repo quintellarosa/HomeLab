@@ -1,0 +1,767 @@
+---
+- name: Ensure OS family is supported by ExternalGateway role
+  ansible.builtin.assert:
+    that:
+      - ansible_facts['os_family'] in ['Debian', 'RedHat', 'Suse']
+    fail_msg: "Unsupported OS family '{{ ansible_facts['os_family'] }}' for ExternalGateway role (supported: Debian, RedHat, Suse)."
+
+# ---------------------------------------------------------------------------
+# 1. Verify that this host is running a Kubernetes Master (control plane)
+# ---------------------------------------------------------------------------
+- name: Check Kubernetes master files on target host
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  loop:
+    - "{{ external_gateway_kubeconfig }}"
+    - "{{ external_gateway_apiserver_manifest }}"
+  register: _extgw_master_files
+
+- name: Check if Kubernetes Master is running on this host
+  ansible.builtin.command:
+    cmd: >-
+      kubectl --kubeconfig {{ external_gateway_kubeconfig }}
+      get nodes -l node-role.kubernetes.io/control-plane
+      --no-headers
+  register: _extgw_master_running_cmd
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when:
+    - _extgw_master_files.results[0].stat.exists
+    - _extgw_master_files.results[1].stat.exists
+
+- name: Record whether target host has a running Kubernetes Master
+  ansible.builtin.set_fact:
+    _extgw_has_running_master: >-
+      {{
+        (_extgw_master_files.results[0].stat.exists | default(false))
+        and (_extgw_master_files.results[1].stat.exists | default(false))
+        and (_extgw_master_running_cmd.rc | default(1) == 0)
+        and ((_extgw_master_running_cmd.stdout | default('') | trim | length) > 0)
+      }}
+
+- name: Skip ExternalGateway when disabled or no running Kubernetes Master is detected
+  ansible.builtin.debug:
+    msg: "Skipping ExternalGateway role: enabled={{ external_gateway_enabled }}, running_master={{ _extgw_has_running_master }}."
+  when: not (external_gateway_enabled | bool) or not (_extgw_has_running_master | bool)
+
+# ---------------------------------------------------------------------------
+# 2. Discover exposed apps from inventory 'deploys:' and 'pgadmin.kubernetes'
+# ---------------------------------------------------------------------------
+- name: Reconcile ExternalGateway for internet-exposed Kubernetes applications
+  when:
+    - external_gateway_enabled | bool
+    - _extgw_has_running_master | bool
+  block:
+    - name: Gather network facts if default_ipv4 is unavailable
+      ansible.builtin.setup:
+        gather_subset:
+          - "!all"
+          - network
+      when: ansible_facts['default_ipv4'] is not defined
+
+    - name: Resolve ExternalGateway host bind IP and interface
+      ansible.builtin.set_fact:
+        _extgw_resolved_bind_ip: >-
+          {{
+            external_gateway_bind_ip
+            if (external_gateway_bind_ip | default('') | trim | length > 0)
+            else (ansible_facts['default_ipv4']['address'] | default(''))
+          }}
+        _extgw_resolved_bind_iface: >-
+          {{
+            external_gateway_bind_interface
+            if (external_gateway_bind_interface | default('') | trim | length > 0)
+            else (ansible_facts['default_ipv4']['interface'] | default(''))
+          }}
+
+    - name: Compute exposed Kubernetes applications from inventory
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - |
+            import json, re, sys
+
+            ext_domain = (sys.argv[1] or "").strip()
+            deploys_cfg = json.loads(sys.argv[2]) if sys.argv[2] else {}
+            pgadmin_cfg = json.loads(sys.argv[3]) if sys.argv[3] else {}
+            catalog = json.loads(sys.argv[4]) if sys.argv[4] else {}
+
+            exposed = []
+            seen_hosts = set()
+            warnings = []
+
+            def to_bool(v, default=False):
+                if isinstance(v, bool):
+                    return v
+                if v is None:
+                    return default
+                return str(v).strip().lower() in ("true", "yes", "1", "on")
+
+            def register_app(app_key, app_cfg):
+                if not isinstance(app_cfg, dict):
+                    return
+                if not to_bool(app_cfg.get("expose_to_internet"), False):
+                    return
+                if app_key not in catalog:
+                    warnings.append(f"'{app_key}' has expose_to_internet=true but has no HTTP route in external_gateway_app_catalog; skipping.")
+                    return
+                meta = catalog[app_key]
+                ext_host = (app_cfg.get("external_hostname") or "").strip()
+                if not ext_host and ext_domain:
+                    ext_host = f"{meta['subdomain']}.{ext_domain}"
+                if not ext_host or ext_host in seen_hosts:
+                    return
+                seen_hosts.add(ext_host)
+                ns = (app_cfg.get("namespace") or meta["namespace"]).strip()
+                svc = (app_cfg.get("external_service") or meta["service"]).strip()
+                port = int(app_cfg.get("external_port") or meta["port"])
+                req_auth = to_bool(app_cfg.get("require_edge_auth"), bool(meta.get("require_edge_auth", True)))
+                ip_list = app_cfg.get("external_ip_allowlist") or []
+                if isinstance(ip_list, str):
+                    ip_list = [ip_list]
+                slug = re.sub(r"[^a-z0-9-]+", "-", app_key.lower()).strip("-")
+                exposed.append({
+                    "key": app_key,
+                    "id": slug,
+                    "external_hostname": ext_host,
+                    "namespace": ns,
+                    "service": svc,
+                    "port": port,
+                    "require_edge_auth": req_auth,
+                    "ip_allowlist": list(ip_list),
+                })
+
+            if isinstance(deploys_cfg, dict):
+                for k, v in deploys_cfg.items():
+                    register_app(k, v)
+
+            if isinstance(pgadmin_cfg, dict):
+                mode = str(pgadmin_cfg.get("mode") or "kubernetes").strip().lower()
+                k8s_pg = pgadmin_cfg.get("kubernetes") or {}
+                if mode == "kubernetes" and isinstance(k8s_pg, dict):
+                    register_app("pgAdmin", k8s_pg)
+
+            need_oauth = any(a["require_edge_auth"] for a in exposed)
+            kc_exposed = any(a["key"] == "Keycloak" for a in exposed)
+            print(json.dumps({
+                "exposed": exposed,
+                "need_oauth2_proxy": need_oauth,
+                "keycloak_exposed": kc_exposed,
+                "warnings": warnings,
+            }))
+          - "{{ external_gateway_external_domain }}"
+          - "{{ (deploys | default({})) | to_json }}"
+          - "{{ (pgadmin | default({})) | to_json }}"
+          - "{{ external_gateway_app_catalog | to_json }}"
+      register: _extgw_discovery_raw
+      changed_when: false
+      check_mode: false
+
+    - name: Parse ExternalGateway exposed apps discovery
+      ansible.builtin.set_fact:
+        _extgw_discovery: "{{ _extgw_discovery_raw.stdout | from_json }}"
+        _extgw_exposed_apps: "{{ (_extgw_discovery_raw.stdout | from_json).exposed }}"
+        _extgw_need_oauth2_proxy: "{{ (_extgw_discovery_raw.stdout | from_json).need_oauth2_proxy | bool }}"
+        _extgw_keycloak_exposed: "{{ (_extgw_discovery_raw.stdout | from_json).keycloak_exposed | bool }}"
+
+    - name: Display ExternalGateway discovery warnings
+      ansible.builtin.debug:
+        msg: "WARNING: {{ item }}"
+      loop: "{{ _extgw_discovery.warnings | default([]) }}"
+      when: (_extgw_discovery.warnings | default([]) | length) > 0
+
+    # When no apps are marked expose_to_internet: true, ensure Traefik/oauth2-proxy are stopped if previously deployed
+    - name: Ensure no external routes remain active when no apps have expose_to_internet enabled
+      when: (_extgw_exposed_apps | length) == 0
+      block:
+        - name: Scale down existing ExternalGateway proxy deployments when zero apps are exposed
+          ansible.builtin.command:
+            cmd: >-
+              kubectl --kubeconfig {{ external_gateway_kubeconfig }}
+              -n {{ external_gateway_namespace }}
+              scale deployment/{{ item }} --replicas=0
+          loop:
+            - traefik
+            - oauth2-proxy
+          when: not ansible_check_mode
+          failed_when: false
+          changed_when: false
+
+        - name: Report no internet-exposed apps configured
+          ansible.builtin.debug:
+            msg: >-
+              No Kubernetes applications have 'expose_to_internet: true' in inventory.yml;
+              ExternalGateway is idle (nothing exposed on port {{ external_gateway_https_port }}).
+
+    # -----------------------------------------------------------------------
+    # 3. Deploy/update Wildcard Cert, CrowdSec, oauth2-proxy, Traefik & Firewall
+    # -----------------------------------------------------------------------
+    - name: Deploy and reconcile ExternalGateway for exposed applications
+      when: (_extgw_exposed_apps | length) > 0
+      block:
+        - name: Verify ExternalGateway prerequisites
+          ansible.builtin.assert:
+            that:
+              - (external_gateway_external_domain | default('') | trim | length) > 0
+              - (_extgw_resolved_bind_ip | default('') | trim | length) > 0
+              - (not (_extgw_need_oauth2_proxy | bool)) or (_extgw_keycloak_exposed | bool)
+            fail_msg: >-
+              ExternalGateway prerequisite failed: ensure 'domains.external' is set in inventory.yml,
+              the host has a valid IPv4 bind address, and if any exposed app requires edge ForwardAuth
+              (AWX, GitLab, Backstage, ArgoCD, Headlamp, HubbleUI, pgAdmin), set
+              'deploys.Keycloak.expose_to_internet: true' (or override 'require_edge_auth: false' on the app).
+
+        - name: Verify Let's Encrypt ClusterIssuer '{{ external_gateway_cert_issuer }}' exists
+          ansible.builtin.command:
+            cmd: >-
+              kubectl --kubeconfig {{ external_gateway_kubeconfig }}
+              get clusterissuer {{ external_gateway_cert_issuer }}
+          register: _extgw_issuer_check
+          changed_when: false
+          failed_when: false
+          check_mode: false
+
+        - name: Assert Let's Encrypt ClusterIssuer is configured before issuing wildcard certificate
+          ansible.builtin.assert:
+            that:
+              - _extgw_issuer_check.rc == 0
+            fail_msg: >-
+              cert-manager ClusterIssuer '{{ external_gateway_cert_issuer }}' was not found.
+              Add 'vault_cloudflare_api_token' and 'vault_letsencrypt_email' to vault/vault.yml
+              and run the CertManager role first (ansible-playbook playbooks/RunRole.yml -K --ask-vault-pass
+              -e target_hosts=DellPrecision7550 -e target_roles=CertManager).
+          when: not ansible_check_mode
+
+        - name: Ensure ExternalGateway namespace '{{ external_gateway_namespace }}' exists
+          ansible.builtin.shell:
+            cmd: >-
+              kubectl --kubeconfig {{ external_gateway_kubeconfig }}
+              create namespace {{ external_gateway_namespace }}
+              --dry-run=client -o yaml
+              | kubectl --kubeconfig {{ external_gateway_kubeconfig }} apply -f -
+          when: not ansible_check_mode
+          register: _extgw_ns_apply
+          changed_when: "'created' in _extgw_ns_apply.stdout"
+
+        - name: Ensure ExternalGateway manifest and Traefik log directories exist
+          ansible.builtin.file:
+            path: "{{ item }}"
+            state: directory
+            owner: root
+            group: root
+            mode: "0755"
+          loop:
+            - "{{ external_gateway_manifest_dir }}"
+            - "{{ external_gateway_traefik_log_dir }}"
+
+        - name: Ensure kernel inotify limits support Kubernetes pods, Traefik, and CrowdSec log tailing
+          ansible.builtin.copy:
+            dest: /etc/sysctl.d/99-homelab-external-gateway-inotify.conf
+            owner: root
+            group: root
+            mode: "0644"
+            content: |
+              fs.inotify.max_user_instances = 1024
+              fs.inotify.max_user_watches = 524288
+          register: _extgw_inotify_sysctl
+
+        - name: Apply kernel inotify sysctl settings
+          ansible.builtin.command:
+            cmd: sysctl -p /etc/sysctl.d/99-homelab-external-gateway-inotify.conf
+          when:
+            - _extgw_inotify_sysctl is changed
+            - not ansible_check_mode
+          changed_when: true
+
+        - name: Configure logrotate for ExternalGateway Traefik access logs
+          ansible.builtin.copy:
+            dest: /etc/logrotate.d/external-gateway-traefik
+            owner: root
+            group: root
+            mode: "0644"
+            content: |
+              {{ external_gateway_traefik_log_dir }}/access.log {
+                  daily
+                  rotate 7
+                  maxsize 50M
+                  missingok
+                  notifempty
+                  compress
+                  delaycompress
+                  copytruncate
+              }
+
+        # 3a. Wildcard Let's Encrypt Certificate (*.quintellarosa.com)
+        - name: Render wildcard TLS Certificate manifest
+          ansible.builtin.template:
+            src: wildcard-cert.yaml.j2
+            dest: "{{ external_gateway_manifest_dir }}/wildcard-cert.yaml"
+            owner: root
+            group: root
+            mode: "0644"
+
+        - name: Apply wildcard TLS Certificate manifest
+          ansible.builtin.command:
+            cmd: >-
+              kubectl --kubeconfig {{ external_gateway_kubeconfig }}
+              apply -f {{ external_gateway_manifest_dir }}/wildcard-cert.yaml
+          when: not ansible_check_mode
+          register: _extgw_cert_apply
+          changed_when: >-
+            ('created' in _extgw_cert_apply.stdout)
+            or ('configured' in _extgw_cert_apply.stdout)
+
+        - name: Wait for wildcard TLS Certificate '{{ external_gateway_wildcard_cert_name }}' to become Ready
+          ansible.builtin.command:
+            cmd: >-
+              kubectl --kubeconfig {{ external_gateway_kubeconfig }}
+              -n {{ external_gateway_namespace }}
+              wait --for=condition=Ready certificate/{{ external_gateway_wildcard_cert_name }} --timeout=300s
+          when: not ansible_check_mode
+          changed_when: false
+
+        # 3b. CrowdSec IPS + AppSec WAF
+        - name: Provision CrowdSec IPS and AppSec WAF
+          when: external_gateway_crowdsec_enabled | bool
+          block:
+            - name: Ensure CrowdSec bouncer API key Secret exists
+              ansible.builtin.command:
+                argv:
+                  - python3
+                  - -c
+                  - |
+                    import base64, json, os, secrets, subprocess, sys
+                    kubeconfig, ns, sec_name = sys.argv[1:4]
+                    override_key = os.environ.get("CROWDSEC_OVERRIDE_KEY", "").strip()
+                    existing_key = ""
+                    res = subprocess.run(
+                        ["kubectl", "--kubeconfig", kubeconfig, "-n", ns, "get", "secret", sec_name, "-o", "json"],
+                        capture_output=True, text=True
+                    )
+                    if res.returncode == 0:
+                        data = json.loads(res.stdout).get("data") or {}
+                        if "BOUNCER_KEY_traefik" in data:
+                            existing_key = base64.b64decode(data["BOUNCER_KEY_traefik"]).decode("utf-8")
+                    desired_key = override_key or existing_key or secrets.token_hex(24)
+                    if existing_key == desired_key:
+                        print("unchanged")
+                        sys.exit(0)
+                    secret_obj = {
+                        "apiVersion": "v1",
+                        "kind": "Secret",
+                        "metadata": {"name": sec_name, "namespace": ns},
+                        "type": "Opaque",
+                        "stringData": {"BOUNCER_KEY_traefik": desired_key},
+                    }
+                    out = subprocess.check_output(
+                        ["kubectl", "--kubeconfig", kubeconfig, "apply", "-f", "-"],
+                        input=json.dumps(secret_obj),
+                        text=True,
+                    ).strip()
+                    print(out)
+                  - "{{ external_gateway_kubeconfig }}"
+                  - "{{ external_gateway_namespace }}"
+                  - "crowdsec-secrets"
+              environment:
+                CROWDSEC_OVERRIDE_KEY: "{{ external_gateway_crowdsec_bouncer_key }}"
+              no_log: true
+              when: not ansible_check_mode
+              register: _extgw_crowdsec_secret_apply
+              changed_when: >-
+                ('created' in (_extgw_crowdsec_secret_apply.stdout | default('')))
+                or ('configured' in (_extgw_crowdsec_secret_apply.stdout | default('')))
+
+            - name: Render CrowdSec Kubernetes manifests
+              ansible.builtin.template:
+                src: crowdsec.yaml.j2
+                dest: "{{ external_gateway_manifest_dir }}/crowdsec.yaml"
+                owner: root
+                group: root
+                mode: "0644"
+
+            - name: Apply CrowdSec Kubernetes manifests
+              ansible.builtin.command:
+                cmd: >-
+                  kubectl --kubeconfig {{ external_gateway_kubeconfig }}
+                  apply -f {{ external_gateway_manifest_dir }}/crowdsec.yaml
+              when: not ansible_check_mode
+              register: _extgw_crowdsec_apply
+              changed_when: >-
+                ('created' in _extgw_crowdsec_apply.stdout)
+                or ('configured' in _extgw_crowdsec_apply.stdout)
+
+            - name: Restart CrowdSec if ConfigMap or Secret changed
+              ansible.builtin.command:
+                cmd: >-
+                  kubectl --kubeconfig {{ external_gateway_kubeconfig }}
+                  -n {{ external_gateway_namespace }}
+                  rollout restart deployment/crowdsec
+              when:
+                - not ansible_check_mode
+                - >-
+                  (_extgw_crowdsec_secret_apply is changed)
+                  or ('configmap/crowdsec-acquis configured' in (_extgw_crowdsec_apply.stdout | default('')))
+                - "'deployment.apps/crowdsec created' not in (_extgw_crowdsec_apply.stdout | default(''))"
+              changed_when: true
+
+            - name: Wait for CrowdSec deployment to become Ready
+              ansible.builtin.command:
+                cmd: >-
+                  kubectl --kubeconfig {{ external_gateway_kubeconfig }}
+                  -n {{ external_gateway_namespace }}
+                  rollout status deployment/crowdsec --timeout=300s
+              when: not ansible_check_mode
+              changed_when: false
+
+        # 3c. oauth2-proxy ForwardAuth (only when any exposed app has require_edge_auth: true)
+        - name: Provision oauth2-proxy ForwardAuth backed by Keycloak OIDC
+          when: _extgw_need_oauth2_proxy | bool
+          block:
+            - name: Sync oauth2-proxy OIDC client in Keycloak and ensure oauth2-proxy-secrets
+              ansible.builtin.command:
+                argv:
+                  - python3
+                  - -c
+                  - |
+                    import base64, json, os, secrets, ssl, subprocess, sys, urllib.error, urllib.parse, urllib.request
+
+                    (
+                        kubeconfig, ns, sec_name, auth_host, ext_domain,
+                        kc_int_host, kc_realm, kc_user, kc_pass,
+                        client_id, override_client_sec, override_cookie_sec, ca_file
+                    ) = sys.argv[1:14]
+
+                    existing = {}
+                    res = subprocess.run(
+                        ["kubectl", "--kubeconfig", kubeconfig, "-n", ns, "get", "secret", sec_name, "-o", "json"],
+                        capture_output=True, text=True
+                    )
+                    if res.returncode == 0:
+                        for k, v in (json.loads(res.stdout).get("data") or {}).items():
+                            existing[k] = base64.b64decode(v).decode("utf-8")
+
+                    cookie_sec = override_cookie_sec or existing.get("OAUTH2_PROXY_COOKIE_SECRET") or ""
+                    if not cookie_sec:
+                        cookie_sec = base64.urlsafe_b64encode(secrets.token_bytes(32)).decode("ascii")
+
+                    client_sec = override_client_sec or existing.get("OAUTH2_PROXY_CLIENT_SECRET") or ""
+
+                    if kc_int_host and kc_pass:
+                        ctx = ssl.create_default_context()
+                        if ca_file and os.path.exists(ca_file):
+                            ctx.load_verify_locations(cafile=ca_file)
+                        base_url = f"https://{kc_int_host}"
+
+                        def kc_req(method, path, data=None, token=None, form=False):
+                            headers = {}
+                            body = None
+                            if token:
+                                headers["Authorization"] = f"Bearer {token}"
+                            if data is not None:
+                                if form:
+                                    body = urllib.parse.urlencode(data).encode("utf-8")
+                                    headers["Content-Type"] = "application/x-www-form-urlencoded"
+                                else:
+                                    body = json.dumps(data).encode("utf-8")
+                                    headers["Content-Type"] = "application/json"
+                            req = urllib.request.Request(f"{base_url}{path}", data=body, headers=headers, method=method)
+                            try:
+                                with urllib.request.urlopen(req, context=ctx, timeout=15) as resp:
+                                    raw = resp.read().decode("utf-8")
+                                    return resp.status, (json.loads(raw) if raw else None)
+                            except urllib.error.HTTPError as e:
+                                return e.code, None
+                            except Exception:
+                                return 0, None
+
+                        st, tok_obj = kc_req(
+                            "POST",
+                            "/realms/master/protocol/openid-connect/token",
+                            data={"grant_type": "password", "client_id": "admin-cli", "username": kc_user, "password": kc_pass},
+                            form=True,
+                        )
+                        if st == 200 and isinstance(tok_obj, dict) and tok_obj.get("access_token"):
+                            token = tok_obj["access_token"]
+                            st_c, clients = kc_req(
+                                "GET",
+                                f"/admin/realms/{kc_realm}/clients?clientId={urllib.parse.quote(client_id)}",
+                                token=token,
+                            )
+                            existing_client = next((c for c in (clients or []) if c.get("clientId") == client_id), None)
+                            redirect_uri = f"https://{auth_host}/oauth2/callback"
+                            web_origin = f"https://*.{ext_domain}"
+                            payload = {
+                                "clientId": client_id,
+                                "name": "External Gateway oauth2-proxy",
+                                "enabled": True,
+                                "protocol": "openid-connect",
+                                "publicClient": False,
+                                "standardFlowEnabled": True,
+                                "implicitFlowEnabled": False,
+                                "directAccessGrantsEnabled": False,
+                                "serviceAccountsEnabled": False,
+                                "redirectUris": [redirect_uri],
+                                "webOrigins": [web_origin],
+                            }
+                            if not existing_client:
+                                st_cr, _ = kc_req("POST", f"/admin/realms/{kc_realm}/clients", data=payload, token=token)
+                                if st_cr in (200, 201, 204):
+                                    _, clients = kc_req(
+                                        "GET",
+                                        f"/admin/realms/{kc_realm}/clients?clientId={urllib.parse.quote(client_id)}",
+                                        token=token,
+                                    )
+                                    existing_client = next((c for c in (clients or []) if c.get("clientId") == client_id), None)
+                            else:
+                                cur_uris = set(existing_client.get("redirectUris") or [])
+                                if redirect_uri not in cur_uris:
+                                    existing_client["redirectUris"] = sorted(cur_uris.union([redirect_uri]))
+                                    existing_client["webOrigins"] = sorted(set(existing_client.get("webOrigins") or []).union([web_origin]))
+                                    kc_req("PUT", f"/admin/realms/{kc_realm}/clients/{existing_client['id']}", data=existing_client, token=token)
+
+                            if existing_client and existing_client.get("id") and not override_client_sec:
+                                st_s, sec_obj = kc_req(
+                                    "GET",
+                                    f"/admin/realms/{kc_realm}/clients/{existing_client['id']}/client-secret",
+                                    token=token,
+                                )
+                                if st_s == 200 and isinstance(sec_obj, dict) and sec_obj.get("value"):
+                                    client_sec = sec_obj["value"]
+
+                    if not client_sec:
+                        sys.stderr.write("Unable to obtain OAUTH2_PROXY_CLIENT_SECRET from Keycloak or Vault.\n")
+                        sys.exit(1)
+
+                    desired = {
+                        "OAUTH2_PROXY_CLIENT_SECRET": client_sec,
+                        "OAUTH2_PROXY_COOKIE_SECRET": cookie_sec,
+                    }
+                    if existing == desired:
+                        print("unchanged")
+                        sys.exit(0)
+                    secret_obj = {
+                        "apiVersion": "v1",
+                        "kind": "Secret",
+                        "metadata": {"name": sec_name, "namespace": ns},
+                        "type": "Opaque",
+                        "stringData": desired,
+                    }
+                    out = subprocess.check_output(
+                        ["kubectl", "--kubeconfig", kubeconfig, "apply", "-f", "-"],
+                        input=json.dumps(secret_obj),
+                        text=True,
+                    ).strip()
+                    print(out)
+                  - "{{ external_gateway_kubeconfig }}"
+                  - "{{ external_gateway_namespace }}"
+                  - "oauth2-proxy-secrets"
+                  - "{{ external_gateway_oauth2_proxy_auth_hostname }}"
+                  - "{{ external_gateway_external_domain }}"
+                  - "{{ external_gateway_oauth2_proxy_keycloak_internal_hostname }}"
+                  - "{{ external_gateway_oauth2_proxy_keycloak_realm }}"
+                  - "{{ external_gateway_oauth2_proxy_keycloak_admin_user }}"
+                  - "{{ external_gateway_oauth2_proxy_keycloak_admin_password }}"
+                  - "{{ external_gateway_oauth2_proxy_client_id }}"
+                  - "{{ external_gateway_oauth2_proxy_client_secret }}"
+                  - "{{ external_gateway_oauth2_proxy_cookie_secret }}"
+                  - "{{ external_gateway_ca_cert_file }}"
+              no_log: true
+              when: not ansible_check_mode
+              register: _extgw_oauth_secret_apply
+              changed_when: >-
+                ('created' in (_extgw_oauth_secret_apply.stdout | default('')))
+                or ('configured' in (_extgw_oauth_secret_apply.stdout | default('')))
+
+            - name: Render oauth2-proxy Kubernetes manifests
+              ansible.builtin.template:
+                src: oauth2-proxy.yaml.j2
+                dest: "{{ external_gateway_manifest_dir }}/oauth2-proxy.yaml"
+                owner: root
+                group: root
+                mode: "0644"
+
+            - name: Apply oauth2-proxy Kubernetes manifests
+              ansible.builtin.command:
+                cmd: >-
+                  kubectl --kubeconfig {{ external_gateway_kubeconfig }}
+                  apply -f {{ external_gateway_manifest_dir }}/oauth2-proxy.yaml
+              when: not ansible_check_mode
+              register: _extgw_oauth_apply
+              changed_when: >-
+                ('created' in _extgw_oauth_apply.stdout)
+                or ('configured' in _extgw_oauth_apply.stdout)
+
+            - name: Restart oauth2-proxy if ConfigMap or Secret changed
+              ansible.builtin.command:
+                cmd: >-
+                  kubectl --kubeconfig {{ external_gateway_kubeconfig }}
+                  -n {{ external_gateway_namespace }}
+                  rollout restart deployment/oauth2-proxy
+              when:
+                - not ansible_check_mode
+                - >-
+                  (_extgw_oauth_secret_apply is changed)
+                  or ('configmap/oauth2-proxy-config configured' in (_extgw_oauth_apply.stdout | default('')))
+                - "'deployment.apps/oauth2-proxy created' not in (_extgw_oauth_apply.stdout | default(''))"
+              changed_when: true
+
+            - name: Wait for oauth2-proxy deployment to become Ready
+              ansible.builtin.command:
+                cmd: >-
+                  kubectl --kubeconfig {{ external_gateway_kubeconfig }}
+                  -n {{ external_gateway_namespace }}
+                  rollout status deployment/oauth2-proxy --timeout=180s
+              when: not ansible_check_mode
+              changed_when: false
+
+        - name: Remove unused oauth2-proxy deployment when no exposed app requires edge auth
+          ansible.builtin.command:
+            cmd: >-
+              kubectl --kubeconfig {{ external_gateway_kubeconfig }}
+              -n {{ external_gateway_namespace }}
+              delete deployment/oauth2-proxy --ignore-not-found=true
+          when:
+            - not (_extgw_need_oauth2_proxy | bool)
+            - not ansible_check_mode
+          register: _extgw_oauth_del
+          changed_when: "'deleted' in (_extgw_oauth_del.stdout | default(''))"
+
+        # 3d. Traefik v3 Edge Reverse Proxy (bound strictly to bind_ip:443)
+        - name: Render Traefik ExternalGateway manifests
+          ansible.builtin.template:
+            src: traefik.yaml.j2
+            dest: "{{ external_gateway_manifest_dir }}/traefik.yaml"
+            owner: root
+            group: root
+            mode: "0644"
+
+        - name: Apply Traefik ExternalGateway manifests
+          ansible.builtin.command:
+            cmd: >-
+              kubectl --kubeconfig {{ external_gateway_kubeconfig }}
+              apply -f {{ external_gateway_manifest_dir }}/traefik.yaml
+          when: not ansible_check_mode
+          register: _extgw_traefik_apply
+          changed_when: >-
+            ('created' in _extgw_traefik_apply.stdout)
+            or ('configured' in _extgw_traefik_apply.stdout)
+
+        - name: Restart Traefik if ConfigMap or CrowdSec Secret changed
+          ansible.builtin.command:
+            cmd: >-
+              kubectl --kubeconfig {{ external_gateway_kubeconfig }}
+              -n {{ external_gateway_namespace }}
+              rollout restart deployment/traefik
+          when:
+            - not ansible_check_mode
+            - >-
+              ('configmap/traefik-config configured' in (_extgw_traefik_apply.stdout | default('')))
+              or ((_extgw_crowdsec_secret_apply is defined) and (_extgw_crowdsec_secret_apply is changed))
+            - "'deployment.apps/traefik created' not in (_extgw_traefik_apply.stdout | default(''))"
+          changed_when: true
+
+        - name: Wait for Traefik ExternalGateway deployment to become Ready
+          ansible.builtin.command:
+            cmd: >-
+              kubectl --kubeconfig {{ external_gateway_kubeconfig }}
+              -n {{ external_gateway_namespace }}
+              rollout status deployment/traefik --timeout=240s
+          when: not ansible_check_mode
+          changed_when: false
+
+        # 3e. Host firewall: open ONLY HTTPS port 443 on the physical LAN interface
+        - name: Configure host firewall for ExternalGateway HTTPS port {{ external_gateway_https_port }}
+          when:
+            - external_gateway_configure_firewall | bool
+            - (_extgw_resolved_bind_iface | default('') | length) > 0
+          block:
+            - name: Check if UFW is installed (Debian)
+              ansible.builtin.stat:
+                path: /usr/sbin/ufw
+              register: _extgw_ufw_bin
+              when: ansible_facts['os_family'] == 'Debian'
+
+            - name: Allow HTTPS port {{ external_gateway_https_port }} on {{ _extgw_resolved_bind_iface }} in UFW (Debian)
+              ansible.builtin.command:
+                cmd: >-
+                  ufw allow in on {{ _extgw_resolved_bind_iface }}
+                  to {{ _extgw_resolved_bind_ip }}
+                  port {{ external_gateway_https_port }}
+                  proto tcp
+                  comment 'HomeLab ExternalGateway HTTPS'
+              register: _extgw_ufw_rule
+              changed_when: >-
+                'Rule added' in _extgw_ufw_rule.stdout
+                or 'Rules updated' in _extgw_ufw_rule.stdout
+              when:
+                - ansible_facts['os_family'] == 'Debian'
+                - _extgw_ufw_bin.stat.exists | default(false)
+                - not ansible_check_mode
+
+            - name: Gather service facts to detect firewalld (RedHat / SUSE)
+              ansible.builtin.service_facts:
+              when: ansible_facts['os_family'] in ['RedHat', 'Suse']
+
+            - name: Allow HTTPS port {{ external_gateway_https_port }} in firewalld (RedHat / SUSE)
+              when:
+                - ansible_facts['os_family'] in ['RedHat', 'Suse']
+                - "'firewalld.service' in (ansible_facts.services | default({}))"
+                - ansible_facts.services['firewalld.service'].state == 'running'
+                - not ansible_check_mode
+              block:
+                - name: Detect firewalld zone for {{ _extgw_resolved_bind_iface }}
+                  ansible.builtin.command:
+                    cmd: "firewall-cmd --get-zone-of-interface={{ _extgw_resolved_bind_iface }}"
+                  register: _extgw_fw_zone_cmd
+                  changed_when: false
+                  failed_when: false
+
+                - name: Detect default firewalld zone if interface is unassigned
+                  ansible.builtin.command:
+                    cmd: firewall-cmd --get-default-zone
+                  register: _extgw_fw_default_zone_cmd
+                  changed_when: false
+                  when: _extgw_fw_zone_cmd.rc != 0
+
+                - name: Set ExternalGateway firewalld zone
+                  ansible.builtin.set_fact:
+                    _extgw_fw_zone: >-
+                      {{
+                        (_extgw_fw_zone_cmd.stdout | trim)
+                        if _extgw_fw_zone_cmd.rc == 0
+                        else (_extgw_fw_default_zone_cmd.stdout | trim)
+                      }}
+
+                - name: Query HTTPS port in firewalld zone
+                  ansible.builtin.command:
+                    cmd: "firewall-cmd --permanent --zone={{ _extgw_fw_zone }} --query-port={{ external_gateway_https_port }}/tcp"
+                  register: _extgw_fw_query
+                  changed_when: false
+                  failed_when: false
+
+                - name: Add HTTPS port to firewalld zone
+                  ansible.builtin.command:
+                    cmd: "firewall-cmd --permanent --zone={{ _extgw_fw_zone }} --add-port={{ external_gateway_https_port }}/tcp"
+                  when: _extgw_fw_query.rc != 0
+                  changed_when: true
+                  register: _extgw_fw_added
+
+                - name: Reload firewalld to apply ExternalGateway HTTPS rule
+                  ansible.builtin.command:
+                    cmd: firewall-cmd --reload
+                  when: _extgw_fw_added is changed
+                  changed_when: true
+
+        - name: Report ExternalGateway deployment summary
+          ansible.builtin.debug:
+            msg: >-
+              ExternalGateway active on https://{{ _extgw_resolved_bind_ip }}:{{ external_gateway_https_port }}
+              (TLS: *.{{ external_gateway_external_domain }} via {{ external_gateway_cert_issuer }},
+              CrowdSec={{ external_gateway_crowdsec_enabled }},
+              AppSecWAF={{ external_gateway_crowdsec_appsec_enabled }},
+              oauth2-proxy={{ _extgw_need_oauth2_proxy }},
+              GlobalIPAllowlist={{ external_gateway_ip_allowlist if (external_gateway_ip_allowlist | length > 0) else 'ANY (unrestricted)' }}).
+              Exposed URLs: {{ _extgw_exposed_apps | map(attribute='external_hostname') | map('regex_replace', '^', 'https://') | list | join(', ') }}.
+              Router NAT required: TCP {{ external_gateway_https_port }} -> {{ _extgw_resolved_bind_ip }}:{{ external_gateway_https_port }} (keep port 80 closed).

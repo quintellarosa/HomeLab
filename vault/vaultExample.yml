@@ -42,6 +42,32 @@ vault_argocd_admin_password: "CHANGE_ME_StrongArgoCdAdmin2026"
 # Optional: leave unset to auto-provision and sync from Keycloak
 # vault_headlamp_oidc_client_secret: "CHANGE_ME_HeadlampOidcClientSecret2026"
 
+# Kaniko in-cluster container image builder (optional registry push credentials)
+# Supply either a full Docker config.json or a single registry host/user/password:
+# vault_kaniko_docker_config_json: '{"auths":{"registry.example.com":{"auth":"BASE64_USER_PASS"}}}'
+# vault_kaniko_registry_host: "registry.example.com"
+# vault_kaniko_registry_username: "CHANGE_ME_RegistryUser"
+# vault_kaniko_registry_password: "CHANGE_ME_RegistryPassword"
+
+# Let's Encrypt ACME DNS-01 (Cloudflare DNS-only) & ExternalGateway (https://<app>.<domains.external>)
+# Cloudflare API Token requires ONLY Zone:DNS:Edit permission on your external domain zone.
+vault_letsencrypt_email: "you@quintellarosa.com"
+vault_cloudflare_api_token: "CHANGE_ME_CloudflareDnsEditApiToken"
+# Optional ExternalGateway overrides (auto-generated & persisted in K8s Secrets if omitted):
+# vault_external_gateway_crowdsec_bouncer_key: "CHANGE_ME_48HexCharBouncerKey"
+# vault_oauth2_proxy_client_secret: "CHANGE_ME_OAuth2ProxyKeycloakClientSecret"
+# vault_oauth2_proxy_cookie_secret: "CHANGE_ME_32ByteBase64CookieSecret"
+
+# PostgreSQL (optional superuser 'postgres' password across all hosts in the PostgreSQL group)
+# Leave unset to keep local peer-only authentication for the 'postgres' role
+vault_postgresql_postgres_password: "CHANGE_ME_StrongPostgresSuperuserPass2026"
+
+# pgAdmin 4 (Kubernetes web mode — https://pgadmin.<domain>)
+# Optional: leave unset to auto-generate local admin password and auto-sync Keycloak OIDC client
+# vault_pgadmin_default_email: "admin@quintellarosa.home"
+# vault_pgadmin_default_password: "CHANGE_ME_StrongPgAdminPass2026"
+# vault_pgadmin_oidc_client_secret: "CHANGE_ME_PgAdminOidcClientSecret2026"
+
 # RomM (romm.app retro game manager)
 vault_romm_pg_password: "CHANGE_ME_StrongRommDbPass2026"
 # Optional: leave unset to auto-generate JWT signing key / auto-sync Keycloak OIDC

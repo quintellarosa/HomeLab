@@ -115,8 +115,9 @@ spec:
         app: {{ romm_name }}
     spec:
       enableServiceLinks: false
-{% if _romm_ca_cert_stat.stat.exists | default(false) %}
+{% if (_romm_ca_cert_stat.stat.exists | default(false)) or (romm_snes_multitap | default(false) | bool) %}
       initContainers:
+{% if _romm_ca_cert_stat.stat.exists | default(false) %}
         - name: build-ca-bundle
           image: {{ romm_image }}
           imagePullPolicy: IfNotPresent
@@ -132,6 +133,41 @@ spec:
               readOnly: true
             - name: ca-bundle
               mountPath: /etc/romm-ca-bundle
+{% endif %}
+{% if romm_snes_multitap | default(false) | bool %}
+        - name: patch-ejs-multitap
+          image: {{ romm_image }}
+          imagePullPolicy: IfNotPresent
+          command:
+            - python3
+            - -c
+            - |
+              src = "/var/www/html/assets/emulatorjs/data/emulator.min.js"
+              dst = "/etc/romm-ejs/emulator.min.js"
+              anchor = 'this.writeFile("/home/web_user/.config/retroarch/retroarch.cfg",this.getRetroArchCfg())'
+              rmp = (
+                  'input_libretro_device_p1 = "1"\\n'
+                  'input_libretro_device_p2 = "257"\\n'
+                  'input_libretro_device_p3 = "1"\\n'
+                  'input_libretro_device_p4 = "1"\\n'
+                  'input_libretro_device_p5 = "1"\\n'
+              )
+              data = open(src, "r", encoding="utf-8").read()
+              if anchor in data:
+                  patch = (
+                      anchor
+                      + ',"snes9x"===this.EJS.getCore()&&this.writeFile('
+                      + '"/home/web_user/retroarch/userdata/config/remaps/Snes9x/Snes9x.rmp",'
+                      + "'" + rmp + "')"
+                  )
+                  data = data.replace(anchor, patch, 1)
+              else:
+                  print("WARNING: EmulatorJS anchor not found; copying unpatched emulator.min.js")
+              open(dst, "w", encoding="utf-8").write(data)
+          volumeMounts:
+            - name: ejs-patched
+              mountPath: /etc/romm-ejs
+{% endif %}
 {% endif %}
       containers:
         - name: romm
@@ -181,6 +217,12 @@ spec:
             - name: ca-bundle
               mountPath: /etc/ssl/certs/ca-certificates.crt
               subPath: ca-certificates.crt
+              readOnly: true
+{% endif %}
+{% if romm_snes_multitap | default(false) | bool %}
+            - name: ejs-patched
+              mountPath: /var/www/html/assets/emulatorjs/data/emulator.min.js
+              subPath: emulator.min.js
               readOnly: true
 {% endif %}
           startupProbe:
@@ -236,6 +278,10 @@ spec:
           secret:
             secretName: {{ romm_ca_secret_name }}
         - name: ca-bundle
+          emptyDir: {}
+{% endif %}
+{% if romm_snes_multitap | default(false) | bool %}
+        - name: ejs-patched
           emptyDir: {}
 {% endif %}
 ---

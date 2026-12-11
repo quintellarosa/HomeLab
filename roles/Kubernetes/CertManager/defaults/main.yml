@@ -13,8 +13,9 @@ cert_manager_ca_cert_file: "/etc/kubernetes/homelab-root-ca.crt"
 cert_manager_kubeconfig: "/etc/kubernetes/admin.conf"
 cert_manager_apiserver_manifest: "/etc/kubernetes/manifests/kube-apiserver.yaml"
 
-# Private HomeLab Root CA & ClusterIssuer (follows global inventory 'domain')
-cert_manager_domain: "{{ domain }}"
+# Private HomeLab Root CA & ClusterIssuer (follows global inventory 'domains.internal')
+cert_manager_domain: "{{ domains.internal }}"
+cert_manager_external_domain: "{{ domains.external | default('') }}"
 cert_manager_bootstrap_issuer_name: "homelab-selfsigned-bootstrap"
 cert_manager_ca_cert_name: "homelab-root-ca"
 cert_manager_ca_secret_name: "homelab-root-ca-secret"
@@ -23,6 +24,16 @@ cert_manager_ca_common_name: "{{ cert_manager_domain }} Root CA"
 cert_manager_ca_organization: "HomeLab"
 cert_manager_ca_duration: "87600h"
 cert_manager_ca_renew_before: "8760h"
+
+# Public Let's Encrypt ACME DNS-01 (Cloudflare) ClusterIssuers for domains.external
+# Enabled automatically when domains.external, vault_cloudflare_api_token, and vault_letsencrypt_email are set.
+cert_manager_letsencrypt_enabled: true
+cert_manager_letsencrypt_email: "{{ vault_letsencrypt_email | default('') }}"
+cert_manager_cloudflare_api_token: "{{ vault_cloudflare_api_token | default('') }}"
+cert_manager_cloudflare_secret_name: "cloudflare-api-token-secret"
+cert_manager_letsencrypt_prod_issuer_name: "letsencrypt-prod"
+cert_manager_letsencrypt_staging_issuer_name: "letsencrypt-staging"
+cert_manager_letsencrypt_config_file: "/etc/kubernetes/cert-manager-letsencrypt.yaml"
 
 # Publish Root CA ConfigMap inside the cluster so pods (Backstage, AWX, GitLab) can trust it
 cert_manager_publish_cluster_configmap: true

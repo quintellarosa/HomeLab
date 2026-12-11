@@ -20,7 +20,7 @@ This repository automates a personal HomeLab workstation (**Dell Precision 7550*
    - All Linux roles must support `Debian`, `RedHat`, and `Suse` OS families and use **only** `ansible.builtin.*` modules (no external Galaxy collection dependencies on Linux workstation roles).
    - Windows Server roles (`ActiveDirectoryDomainServices`, `DNS`, `DHCP`) may use `ansible.windows`, `community.windows`, and `microsoft.ad`.
 5. **No hardcoded `virbr0`, `default`, or subnet assumptions.**
-   - Derive domain from `all.vars.domain`, networks/subnets/DNS/ranges from `all.vars.networks.<name>` (`lab01`, `lab02`), hypervisor bridge creation from `create_networks`, K8s interface binding from `bind_to_interface` / `attached_networks`, and VM NIC bindings from `nics`.
+   - Derive domains from `all.vars.domains` (`internal` / `external`), networks/subnets/DNS/ranges from `all.vars.networks.<name>` (`lab01`, `lab02`), hypervisor bridge creation from `create_networks`, K8s interface binding from `bind_to_interface` / `attached_networks`, and VM NIC bindings from `nics`.
 6. **Clean Kubernetes deployments.**
    - Set `revisionHistoryLimit: 2` on custom Deployments so old ReplicaSets don't accumulate.
    - Expose web UIs over trusted HTTPS via Cilium Ingress (`ingressClassName: cilium`) + `cert-manager` (`cert-manager.io/cluster-issuer: homelab-ca`) and mount `/etc/kubernetes/homelab-root-ca.crt` into pods that make outbound HTTPS calls inside the HomeLab.
@@ -30,7 +30,7 @@ This repository automates a personal HomeLab workstation (**Dell Precision 7550*
 ## Repository Structure
 
 ### Inventory (`inventory.yml`)
-- `all.vars.domain`: `"quintellarosa.home"`.
+- `all.vars.domains`: `internal: "quintellarosa.home"`, `external: "quintellarosa.com"`. Each K8s app under `deploys:` (and `pgadmin.kubernetes`) includes an `expose_to_internet: false` flag controlling external exposure.
 - `all.vars.networks`: multi-network dictionary:
   - `lab01`: `192.168.1.0/24` (`255.255.255.0`), gw `192.168.1.1`, DNS `192.168.1.2` / `8.8.8.8`, `dhcp.libvirt: false`, `dhcp.static` `.2–.100`, `dhcp.pool` `.101–.200`, `dhcp.load_balancers` `.240–.250`.
   - `lab02`: `192.168.2.0/24` (`255.255.255.0`), gw `192.168.2.1`, DNS `192.168.2.2` / `8.8.8.8`, `dhcp.libvirt: true`, `dhcp.pool` `.101–.200`, `dhcp.load_balancers` `.240–.250`.
@@ -44,7 +44,7 @@ This repository automates a personal HomeLab workstation (**Dell Precision 7550*
   - `WindowsDomainServices` → `DomainController` (`ansible_host: "{{ networks[nics.nic01.source].dns.primary }}"`, SSH + PowerShell, `Administrator`, uses `~/.ssh/id_ed25519` on CLI and AWX Machine Credential in AWX; collections declared in `collections/requirements.yml`)
   - `PostgreSQL` → `DellPrecision7550`, `LclLnxLabPSQL01`
   - `pgAdmin` → `DellPrecision7550`
-  - `KubernetesClusters` → `Precision7550` (`k8s_local_master` → `DellPrecision7550`, `allow_running_pods: true`, `bind_to_interface: "lab01"`, `deploys: {AWX, GitLab, Keycloak, Backstage, ArgoCD, Crossplane, Headlamp, HubbleUI, RomM}`), `k8s_main`, `k8s_aws`.
+  - `KubernetesClusters` → `Precision7550` (`k8s_local_master` → `DellPrecision7550`, `allow_running_pods: true`, `bind_to_interface: "lab01"`, `deploys: {AWX, GitLab, Keycloak, Backstage, ArgoCD, Crossplane, Kaniko, Headlamp, HubbleUI, RomM}`), `k8s_main`, `k8s_aws`.
 
 ### Roles Layout (`ansible.cfg` `roles_path`)
 Roles are grouped into category subdirectories resolved automatically via `roles_path` in `ansible.cfg` (playbooks and `Deploys` reference roles by their short name):
@@ -52,8 +52,8 @@ Roles are grouped into category subdirectories resolved automatically via `roles
 - `roles/Virtualization/`: `KVM`, `UnattendedISOImage`, `VM`
 - `roles/Infrastructure/`: `NetworkValidation`, `Docker`, `SplitDNS`
 - `roles/DBManagers/`: `PostgreSQL`, `pgAdmin`
-- `roles/Kubernetes/`: `Master`, `CNICilium`, `MetalLB`, `CertManager`, `StorageClass`, `Deploys`
-- `roles/KubernetesApps/`: `AWXOperator`, `AWX`, `GitLabCEOmnibus`, `Keycloak`, `Backstage`, `ArgoCD`, `Crossplane`, `Headlamp`, `HubbleUI`, `RomM`
+- `roles/Kubernetes/`: `Master`, `CNICilium`, `MetalLB`, `CertManager`, `StorageClass`, `Deploys`, `ExternalGateway`
+- `roles/KubernetesApps/`: `AWXOperator`, `AWX`, `GitLabCEOmnibus`, `Keycloak`, `Backstage`, `ArgoCD`, `Crossplane`, `Kaniko`, `Headlamp`, `HubbleUI`, `RomM`
 - `roles/WindowsServer/`: `ActiveDirectoryDomainServices`, `DNS`, `DHCP`
 
 ### Playbooks
@@ -61,7 +61,7 @@ Roles are grouped into category subdirectories resolved automatically via `roles
   ```bash
   ansible-playbook playbooks/DellPrecision7550.yml -K --ask-vault-pass
   ```
-  Runs `NetworkValidation`, desktop roles (`EssentialTools`, `UbuntuGnomeCustomization`, `GoogleChrome`, `GoogleAntigravityIDE`, `Thunderbird`, `InSync`, `OpenLogi`), `KVM` (creates bridges/networks listed in `create_networks`), `Docker`, `PostgreSQL`, `pgAdmin` (when in `pgAdmin` group), K8s core (`Master`, `CNICilium`, `MetalLB`, `CertManager`, `StorageClass`, `SplitDNS`), and `Deploys` (dynamically invokes all workloads declared under `Precision7550.vars.deploys`).
+  Runs `NetworkValidation`, desktop roles (`EssentialTools`, `UbuntuGnomeCustomization`, `GoogleChrome`, `GoogleAntigravityIDE`, `Thunderbird`, `InSync`, `OpenLogi`), `KVM` (creates bridges/networks listed in `create_networks`), `Docker`, `PostgreSQL`, `pgAdmin` (when in `pgAdmin` group), K8s core (`Master`, `CNICilium`, `MetalLB`, `CertManager`, `StorageClass`, `SplitDNS`), `Deploys` (dynamically invokes all workloads declared under `Precision7550.vars.deploys`), and `ExternalGateway` (exposes apps with `expose_to_internet: true` over `domains.external` via Traefik v3 + Let's Encrypt wildcard TLS + CrowdSec + optional `oauth2-proxy` + IP allowlist).
 - `playbooks/DomainController.yml` (`hosts: localhost` for `NetworkValidation`, then `hosts: WindowsDomainServices` for `ActiveDirectoryDomainServices`, `DNS`, `DHCP`) — run with:
   ```bash
   ansible-playbook playbooks/DomainController.yml --ask-vault-pass

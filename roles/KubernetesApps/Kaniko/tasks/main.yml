@@ -1,0 +1,360 @@
+---
+- name: Ensure OS family is supported by Kaniko role
+  ansible.builtin.assert:
+    that:
+      - ansible_facts['os_family'] in ['Debian', 'RedHat', 'Suse']
+    fail_msg: "Unsupported OS family '{{ ansible_facts['os_family'] }}' for Kaniko role (supported: Debian, RedHat, Suse)."
+
+# ---------------------------------------------------------------------------
+# 1. Verify running Kubernetes Master
+# ---------------------------------------------------------------------------
+- name: Check Kubernetes master files on target host
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  loop:
+    - "{{ kaniko_kubeconfig }}"
+    - "{{ kaniko_apiserver_manifest }}"
+  register: _kaniko_master_files
+
+- name: Check if Kubernetes Master is running on this host
+  ansible.builtin.command:
+    cmd: >-
+      kubectl --kubeconfig {{ kaniko_kubeconfig }}
+      get nodes -l node-role.kubernetes.io/control-plane
+      --no-headers
+  register: _kaniko_master_running_cmd
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when:
+    - _kaniko_master_files.results[0].stat.exists
+    - _kaniko_master_files.results[1].stat.exists
+
+- name: Record whether target host has a running Kubernetes Master
+  ansible.builtin.set_fact:
+    _kaniko_has_running_master: >-
+      {{
+        (_kaniko_master_files.results[0].stat.exists | default(false))
+        and (_kaniko_master_files.results[1].stat.exists | default(false))
+        and (_kaniko_master_running_cmd.rc | default(1) == 0)
+        and ((_kaniko_master_running_cmd.stdout | default('') | trim | length) > 0)
+      }}
+
+- name: Skip Kaniko role when target host does not have a running Kubernetes Master
+  ansible.builtin.debug:
+    msg: >-
+      Skipping Kaniko role: no running Kubernetes Master (control plane) was detected on this host.
+  when: not (_kaniko_has_running_master | bool)
+
+# ---------------------------------------------------------------------------
+# 2. Provision Kaniko namespace, RBAC, CA bundle, cache PVC, registry Secret, and helper CLI
+# ---------------------------------------------------------------------------
+- name: Provision Kaniko container image builder infrastructure in Kubernetes
+  when: _kaniko_has_running_master | bool
+  block:
+    - name: Ensure Kaniko namespace exists
+      ansible.builtin.shell:
+        cmd: >-
+          kubectl --kubeconfig {{ kaniko_kubeconfig }} create namespace {{ kaniko_namespace }}
+          --dry-run=client -o yaml
+          | kubectl --kubeconfig {{ kaniko_kubeconfig }} apply -f -
+      when: not ansible_check_mode
+      register: _kaniko_ns_apply
+      changed_when: "'created' in _kaniko_ns_apply.stdout"
+
+    - name: Ensure Kaniko manifest directory exists
+      ansible.builtin.file:
+        path: "{{ kaniko_manifest_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Check if HomeLab Root CA certificate file exists for Kaniko
+      ansible.builtin.stat:
+        path: "{{ kaniko_ca_cert_file }}"
+      register: _kaniko_ca_cert_stat
+
+    - name: Create or update HomeLab Root CA ConfigMap for Kaniko TLS trust
+      when:
+        - _kaniko_ca_cert_stat.stat.exists
+        - not ansible_check_mode
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - |
+            import json
+            import subprocess
+            import sys
+
+            kubeconfig, ns, cm_name, ca_file = sys.argv[1:5]
+            with open(ca_file, "r", encoding="utf-8") as fh:
+                ca_pem = fh.read().strip() + "\n"
+            cm_obj = {
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {"name": cm_name, "namespace": ns},
+                "data": {"ca-certificates.crt": ca_pem},
+            }
+            out = subprocess.check_output(
+                ["kubectl", "--kubeconfig", kubeconfig, "apply", "-f", "-"],
+                input=json.dumps(cm_obj),
+                text=True,
+            ).strip()
+            print(out)
+          - "{{ kaniko_kubeconfig }}"
+          - "{{ kaniko_namespace }}"
+          - "{{ kaniko_ca_configmap_name }}"
+          - "{{ kaniko_ca_cert_file }}"
+      register: _kaniko_ca_cm_apply
+      changed_when: >-
+        ('created' in (_kaniko_ca_cm_apply.stdout | default('')))
+        or ('configured' in (_kaniko_ca_cm_apply.stdout | default('')))
+
+    - name: Create or update Kaniko Docker registry credentials Secret (config.json)
+      when: not ansible_check_mode
+      no_log: true
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - |
+            import base64
+            import json
+            import subprocess
+            import sys
+
+            kubeconfig, ns, secret_name, raw_json, reg_list_json, single_host, single_user, single_pass = sys.argv[1:9]
+
+            if raw_json.strip():
+                docker_cfg = json.loads(raw_json)
+            else:
+                auths = {}
+                for entry in json.loads(reg_list_json or "[]"):
+                    host = (entry.get("host") or "").strip()
+                    user = (entry.get("username") or "").strip()
+                    pw = (entry.get("password") or "").strip()
+                    if host and user and pw:
+                        auths[host] = {
+                            "auth": base64.b64encode(f"{user}:{pw}".encode("utf-8")).decode("ascii")
+                        }
+                if single_host.strip() and single_user.strip() and single_pass.strip():
+                    auths[single_host.strip()] = {
+                        "auth": base64.b64encode(f"{single_user.strip()}:{single_pass.strip()}".encode("utf-8")).decode("ascii")
+                    }
+
+                # Preserve any existing manual auths in the Secret when no credentials are provided via inventory/vault
+                if not auths:
+                    try:
+                        existing_raw = subprocess.check_output(
+                            ["kubectl", "--kubeconfig", kubeconfig, "-n", ns, "get", "secret", secret_name, "-o", "json"],
+                            stderr=subprocess.DEVNULL,
+                            text=True,
+                        )
+                        data = json.loads(existing_raw).get("data") or {}
+                        if data.get("config.json"):
+                            docker_cfg = json.loads(base64.b64decode(data["config.json"]).decode("utf-8"))
+                        else:
+                            docker_cfg = {"auths": {} }
+                    except subprocess.CalledProcessError:
+                        docker_cfg = {"auths": {} }
+                else:
+                    docker_cfg = {"auths": auths}
+
+            secret_obj = {
+                "apiVersion": "v1",
+                "kind": "Secret",
+                "metadata": {"name": secret_name, "namespace": ns},
+                "type": "Opaque",
+                "stringData": {"config.json": json.dumps(docker_cfg, indent=2) + "\n"},
+            }
+            out = subprocess.check_output(
+                ["kubectl", "--kubeconfig", kubeconfig, "apply", "-f", "-"],
+                input=json.dumps(secret_obj),
+                text=True,
+            ).strip()
+            print(out)
+          - "{{ kaniko_kubeconfig }}"
+          - "{{ kaniko_namespace }}"
+          - "{{ kaniko_docker_config_secret_name }}"
+          - "{{ kaniko_docker_config_json }}"
+          - "{{ kaniko_registries | to_json }}"
+          - "{{ kaniko_registry_host }}"
+          - "{{ kaniko_registry_username }}"
+          - "{{ kaniko_registry_password }}"
+      register: _kaniko_docker_secret_apply
+      changed_when: >-
+        ('created' in (_kaniko_docker_secret_apply.stdout | default('')))
+        or ('configured' in (_kaniko_docker_secret_apply.stdout | default('')))
+
+    - name: Render Kaniko base Kubernetes manifests (ServiceAccount, RBAC, Cache PVC)
+      ansible.builtin.template:
+        src: kaniko-base.yaml.j2
+        dest: "{{ kaniko_manifest_dir }}/{{ kaniko_name }}-base.yaml"
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Apply Kaniko base Kubernetes manifests
+      ansible.builtin.command:
+        cmd: >-
+          kubectl --kubeconfig {{ kaniko_kubeconfig }}
+          apply -f {{ kaniko_manifest_dir }}/{{ kaniko_name }}-base.yaml
+      when: not ansible_check_mode
+      register: _kaniko_base_apply
+      changed_when: >-
+        ('created' in _kaniko_base_apply.stdout)
+        or ('configured' in _kaniko_base_apply.stdout)
+
+    - name: Render example Kaniko Build Job manifest
+      ansible.builtin.template:
+        src: kaniko-job-example.yaml.j2
+        dest: "{{ kaniko_manifest_dir }}/{{ kaniko_name }}-job-example.yaml"
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Run Kaniko cache warmer Job for configured base images
+      when:
+        - kaniko_cache_enabled | bool
+        - (kaniko_cache_warm_images | length) > 0
+        - not ansible_check_mode
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - |
+            import hashlib
+            import json
+            import subprocess
+            import sys
+
+            (
+                kubeconfig,
+                ns,
+                warmer_image,
+                sa_name,
+                pvc_name,
+                docker_secret,
+                ca_cm,
+                has_ca_str,
+                warm_images_json,
+                ttl_str,
+            ) = sys.argv[1:11]
+
+            has_ca = has_ca_str.lower() == "true"
+            warm_images = [i.strip() for i in json.loads(warm_images_json) if i and i.strip()]
+            if not warm_images:
+                print("UNCHANGED")
+                sys.exit(0)
+
+            digest = hashlib.sha256(",".join(sorted(warm_images)).encode("utf-8")).hexdigest()[:8]
+            job_name = f"kaniko-warmer-{digest}"
+
+            # Skip if this exact warmer Job already succeeded
+            try:
+                raw = subprocess.check_output(
+                    ["kubectl", "--kubeconfig", kubeconfig, "-n", ns, "get", "job", job_name, "-o", "json"],
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                )
+                if (json.loads(raw).get("status") or {}).get("succeeded", 0) >= 1:
+                    print("UNCHANGED")
+                    sys.exit(0)
+            except subprocess.CalledProcessError:
+                pass
+
+            w_args = ["--cache-dir=/cache"] + [f"--image={img}" for img in warm_images]
+            mounts = [
+                {"name": "kaniko-cache", "mountPath": "/cache"},
+                {"name": "docker-config", "mountPath": "/kaniko/.docker", "readOnly": True},
+            ]
+            vols = [
+                {"name": "kaniko-cache", "persistentVolumeClaim": {"claimName": pvc_name} },
+                {
+                    "name": "docker-config",
+                    "secret": {
+                        "secretName": docker_secret,
+                        "items": [{"key": "config.json", "path": "config.json"}],
+                    },
+                },
+            ]
+            if has_ca:
+                mounts.append({
+                    "name": "homelab-ca",
+                    "mountPath": "/kaniko/ssl/certs/additional-ca-cert-bundle.crt",
+                    "subPath": "ca-certificates.crt",
+                    "readOnly": True,
+                })
+                vols.append({"name": "homelab-ca", "configMap": {"name": ca_cm} })
+
+            job = {
+                "apiVersion": "batch/v1",
+                "kind": "Job",
+                "metadata": {"name": job_name, "namespace": ns},
+                "spec": {
+                    "ttlSecondsAfterFinished": int(ttl_str),
+                    "backoffLimit": 1,
+                    "template": {
+                        "spec": {
+                            "serviceAccountName": sa_name,
+                            "restartPolicy": "Never",
+                            "containers": [
+                                {
+                                    "name": "kaniko-warmer",
+                                    "image": warmer_image,
+                                    "args": w_args,
+                                    "volumeMounts": mounts,
+                                }
+                            ],
+                            "volumes": vols,
+                        }
+                    },
+                },
+            }
+            subprocess.check_call(
+                ["kubectl", "--kubeconfig", kubeconfig, "apply", "-f", "-"],
+                input=json.dumps(job),
+                stdout=subprocess.DEVNULL,
+                text=True,
+            )
+            subprocess.check_call(
+                ["kubectl", "--kubeconfig", kubeconfig, "-n", ns, "wait", "--for=condition=complete", f"job/{job_name}", "--timeout=300s"],
+                stdout=subprocess.DEVNULL,
+            )
+            print("CHANGED")
+          - "{{ kaniko_kubeconfig }}"
+          - "{{ kaniko_namespace }}"
+          - "{{ kaniko_warmer_image }}"
+          - "{{ kaniko_name }}-builder"
+          - "{{ kaniko_cache_pvc_name }}"
+          - "{{ kaniko_docker_config_secret_name }}"
+          - "{{ kaniko_ca_configmap_name }}"
+          - "{{ _kaniko_ca_cert_stat.stat.exists | default(false) | string }}"
+          - "{{ kaniko_cache_warm_images | to_json }}"
+          - "{{ kaniko_job_ttl_seconds_after_finished | string }}"
+      register: _kaniko_warmer_apply
+      changed_when: "'CHANGED' in (_kaniko_warmer_apply.stdout | default(''))"
+
+    - name: Install kaniko-build workstation helper CLI
+      ansible.builtin.template:
+        src: kaniko-build.py.j2
+        dest: "{{ kaniko_helper_cli_path }}"
+        owner: root
+        group: root
+        mode: "0755"
+      when: kaniko_install_helper_cli | bool
+
+    - name: Report Kaniko setup summary
+      ansible.builtin.debug:
+        msg: >-
+          Kaniko ({{ kaniko_image }}) build environment is ready in namespace '{{ kaniko_namespace }}'
+          (ServiceAccount: {{ kaniko_name }}-builder, Cache PVC: {{ kaniko_cache_pvc_name if (kaniko_cache_enabled | bool) else 'disabled' }},
+          HomeLab CA ConfigMap: {{ kaniko_ca_configmap_name if (_kaniko_ca_cert_stat.stat.exists | default(false)) else 'not found' }},
+          Helper CLI: {{ kaniko_helper_cli_path if (kaniko_install_helper_cli | bool) else 'disabled' }}).
+      when: >-
+        (_kaniko_base_apply is changed)
+        or (_kaniko_ca_cm_apply is changed)
+        or (_kaniko_docker_secret_apply is changed)
+        or (_kaniko_warmer_apply is changed)
