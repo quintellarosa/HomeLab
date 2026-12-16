@@ -474,6 +474,7 @@ Desktop packages, UI customization, and personal productivity tools.
 | `Thunderbird` | Installs Mozilla Thunderbird mail client. |
 | `InSync` | Configures the official Insync repository and installs Insync for Google Drive sync. |
 | `OpenLogi` | Installs the latest SHA-256-verified `AprilNEA/OpenLogi` release package (`.deb`/`.rpm`), reloads Logitech HID++ udev rules, and enables `openlogi-agent.service`. |
+| `Spotify` | Configures the official Spotify DEB822 repository (`https://repository.spotify.com`) and installs `spotify-client` on Debian/Ubuntu (or installs `com.spotify.Client` via Flathub Flatpak on RedHat/SUSE). |
 
 ### 2. `roles/Virtualization/`
 KVM hypervisor setup, hands-free OS ISO remastering, and VM lifecycle provisioning.

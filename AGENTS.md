@@ -48,7 +48,7 @@ This repository automates a personal HomeLab workstation (**Dell Precision 7550*
 
 ### Roles Layout (`ansible.cfg` `roles_path`)
 Roles are grouped into category subdirectories resolved automatically via `roles_path` in `ansible.cfg` (playbooks and `Deploys` reference roles by their short name):
-- `roles/Workstation/`: `EssentialTools`, `UbuntuGnomeCustomization`, `GoogleChrome`, `GoogleAntigravityIDE`, `Thunderbird`, `InSync`, `OpenLogi`
+- `roles/Workstation/`: `EssentialTools`, `UbuntuGnomeCustomization`, `GoogleChrome`, `GoogleAntigravityIDE`, `Thunderbird`, `InSync`, `OpenLogi`, `Spotify`
 - `roles/Virtualization/`: `KVM`, `UnattendedISOImage`, `VM`
 - `roles/Infrastructure/`: `NetworkValidation`, `Docker`, `SplitDNS`
 - `roles/DBManagers/`: `PostgreSQL`, `pgAdmin`
@@ -61,7 +61,7 @@ Roles are grouped into category subdirectories resolved automatically via `roles
   ```bash
   ansible-playbook playbooks/DellPrecision7550.yml -K --ask-vault-pass
   ```
-  Runs `NetworkValidation`, desktop roles (`EssentialTools`, `UbuntuGnomeCustomization`, `GoogleChrome`, `GoogleAntigravityIDE`, `Thunderbird`, `InSync`, `OpenLogi`), `KVM` (creates bridges/networks listed in `create_networks`), `Docker`, `PostgreSQL`, `pgAdmin` (when in `pgAdmin` group), K8s core (`Master`, `CNICilium`, `MetalLB`, `CertManager`, `StorageClass`, `SplitDNS`), `Deploys` (dynamically invokes all workloads declared under `Precision7550.vars.deploys`), and `ExternalGateway` (exposes apps with `expose_to_internet: true` over `domains.external` via Traefik v3 + Let's Encrypt wildcard TLS + CrowdSec + optional `oauth2-proxy` + IP allowlist).
+  Runs `NetworkValidation`, desktop roles (`EssentialTools`, `UbuntuGnomeCustomization`, `GoogleChrome`, `GoogleAntigravityIDE`, `Thunderbird`, `InSync`, `OpenLogi`, `Spotify`), `KVM` (creates bridges/networks listed in `create_networks`), `Docker`, `PostgreSQL`, `pgAdmin` (when in `pgAdmin` group), K8s core (`Master`, `CNICilium`, `MetalLB`, `CertManager`, `StorageClass`, `SplitDNS`), `Deploys` (dynamically invokes all workloads declared under `Precision7550.vars.deploys`), and `ExternalGateway` (exposes apps with `expose_to_internet: true` over `domains.external` via Traefik v3 + Let's Encrypt wildcard TLS + CrowdSec + optional `oauth2-proxy` + IP allowlist).
 - `playbooks/DomainController.yml` (`hosts: localhost` for `NetworkValidation`, then `hosts: WindowsDomainServices` for `ActiveDirectoryDomainServices`, `DNS`, `DHCP`) — run with:
   ```bash
   ansible-playbook playbooks/DomainController.yml --ask-vault-pass
