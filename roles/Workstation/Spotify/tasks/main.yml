@@ -1,0 +1,20 @@
+---
+- name: Ensure OS family is supported by Spotify role
+  ansible.builtin.assert:
+    that:
+      - ansible_facts['os_family'] in ['Debian', 'RedHat', 'Suse']
+    fail_msg: "Unsupported OS family '{{ ansible_facts['os_family'] }}' for Spotify role (supported: Debian, RedHat, Suse)."
+
+- name: Ensure host architecture is supported by Spotify
+  ansible.builtin.assert:
+    that:
+      - ansible_facts['architecture'] in ['x86_64', 'amd64']
+    fail_msg: "Spotify for Linux only supports x86_64/amd64 (detected: '{{ ansible_facts['architecture'] }}')."
+
+- name: Install Spotify from official APT repository on Debian family
+  ansible.builtin.include_tasks: debian.yml
+  when: ansible_facts['os_family'] == 'Debian'
+
+- name: Install Spotify via Flathub Flatpak on RedHat and SUSE families
+  ansible.builtin.include_tasks: flatpak.yml
+  when: ansible_facts['os_family'] in ['RedHat', 'Suse']

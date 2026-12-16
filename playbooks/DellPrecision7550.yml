@@ -42,6 +42,8 @@
       tags: [InSync, workstation]
     - role: OpenLogi
       tags: [OpenLogi, workstation]
+    - role: Spotify
+      tags: [Spotify, workstation]
     - role: KVM
       tags: [KVM, virtualization]
     #- role: VM

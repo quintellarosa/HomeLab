@@ -1,0 +1,57 @@
+---
+- name: Ensure flatpak is installed
+  ansible.builtin.package:
+    name: flatpak
+    state: present
+
+- name: Ensure Flathub Flatpak remote is configured
+  ansible.builtin.command:
+    argv:
+      - flatpak
+      - remote-add
+      - --if-not-exists
+      - "{{ spotify_flatpak_remote_name }}"
+      - "{{ spotify_flatpak_remote_url }}"
+  register: _spotify_flatpak_remote
+  changed_when: false
+  when: not ansible_check_mode
+
+- name: Check whether Spotify Flatpak is already installed
+  ansible.builtin.command:
+    argv:
+      - flatpak
+      - info
+      - "{{ spotify_flatpak_app_id }}"
+  register: _spotify_flatpak_info
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Install Spotify via Flatpak
+  ansible.builtin.command:
+    argv:
+      - flatpak
+      - install
+      - -y
+      - --noninteractive
+      - "{{ spotify_flatpak_remote_name }}"
+      - "{{ spotify_flatpak_app_id }}"
+  when:
+    - not ansible_check_mode
+    - _spotify_flatpak_info.rc != 0
+  changed_when: true
+
+- name: Update Spotify Flatpak when state is latest
+  ansible.builtin.command:
+    argv:
+      - flatpak
+      - update
+      - -y
+      - --noninteractive
+      - "{{ spotify_flatpak_app_id }}"
+  register: _spotify_flatpak_update
+  when:
+    - not ansible_check_mode
+    - _spotify_flatpak_info.rc == 0
+    - spotify_state == 'latest'
+  changed_when: "'Nothing to do' not in (_spotify_flatpak_update.stdout | default(''))"

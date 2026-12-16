@@ -1,0 +1,48 @@
+---
+- name: Ensure /etc/apt/keyrings directory exists
+  ansible.builtin.file:
+    path: /etc/apt/keyrings
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Download Spotify APT signing key
+  ansible.builtin.get_url:
+    url: "{{ spotify_gpg_key_url }}"
+    dest: "{{ spotify_deb_keyring_path }}"
+    owner: root
+    group: root
+    mode: "0644"
+    force: true
+  register: _spotify_gpg_key
+
+- name: Remove legacy spotify.list and trusted.gpg.d key if present
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - /etc/apt/sources.list.d/spotify.list
+    - /etc/apt/trusted.gpg.d/spotify.gpg
+
+- name: Add Spotify DEB822 repository
+  ansible.builtin.deb822_repository:
+    name: spotify
+    types: deb
+    uris: "{{ spotify_deb_repo_uri }}"
+    suites: "{{ spotify_deb_suite }}"
+    components: "{{ spotify_deb_component }}"
+    architectures: amd64
+    signed_by: "{{ spotify_deb_keyring_path }}"
+    state: present
+  register: _spotify_deb_repo
+
+- name: Update APT cache after configuring Spotify repository
+  ansible.builtin.apt:
+    update_cache: true
+  when: _spotify_deb_repo.changed or _spotify_gpg_key.changed
+
+- name: Install Spotify client package
+  ansible.builtin.apt:
+    name: "{{ spotify_deb_package }}"
+    state: "{{ spotify_state }}"

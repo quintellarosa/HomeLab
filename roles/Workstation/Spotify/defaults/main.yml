@@ -1,0 +1,37 @@
+---
+# Object-like role defaults recursively overridden by inventory 'spotify' (inventory prevails)
+spotify_defaults:
+  state: "present"
+  debian:
+    package: "spotify-client"
+    gpg_key_url: "https://download.spotify.com/debian/pubkey_5384CE82BA52C83A.asc"
+    repo_uri: "https://repository.spotify.com"
+    suite: "stable"
+    component: "non-free"
+    keyring_path: "/etc/apt/keyrings/spotify.asc"
+  flatpak:
+    remote_name: "flathub"
+    remote_url: "https://dl.flathub.org/repo/flathub.flatpakrepo"
+    app_id: "com.spotify.Client"
+
+_spotify_cfg: >-
+  {{
+    spotify_defaults
+    | combine(
+        (spotify | default({}))
+        if (spotify is defined and spotify is mapping)
+        else {},
+        recursive=True
+      )
+  }}
+
+spotify_state: "{{ _spotify_cfg.state }}"
+spotify_deb_package: "{{ _spotify_cfg.debian.package }}"
+spotify_gpg_key_url: "{{ _spotify_cfg.debian.gpg_key_url }}"
+spotify_deb_repo_uri: "{{ _spotify_cfg.debian.repo_uri }}"
+spotify_deb_suite: "{{ _spotify_cfg.debian.suite }}"
+spotify_deb_component: "{{ _spotify_cfg.debian.component }}"
+spotify_deb_keyring_path: "{{ _spotify_cfg.debian.keyring_path }}"
+spotify_flatpak_remote_name: "{{ _spotify_cfg.flatpak.remote_name }}"
+spotify_flatpak_remote_url: "{{ _spotify_cfg.flatpak.remote_url }}"
+spotify_flatpak_app_id: "{{ _spotify_cfg.flatpak.app_id }}"
